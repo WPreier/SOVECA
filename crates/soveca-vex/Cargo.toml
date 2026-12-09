@@ -13,7 +13,14 @@ description = "4-stage automated VEX evaluation engine with conservative dynamic
 workspace = true
 
 [dependencies]
+chrono.workspace = true
+petgraph.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 soveca-core.workspace = true
 soveca-vulndb.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

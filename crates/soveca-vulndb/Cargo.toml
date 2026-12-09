@@ -13,6 +13,16 @@ description = "Local-first federated vulnerability advisory cache interfaces for
 workspace = true
 
 [dependencies]
+chrono.workspace = true
+flate2.workspace = true
+redb.workspace = true
+reqwest.workspace = true
 semver.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
 soveca-core.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -2,14 +2,29 @@
 // Copyright 2026 Wolfgang Preier (https://www.ppc.at)
 // Co-Author: Antigravity
 
-//! Four-stage VEX evaluation pipeline and OpenVEX v0.2.0 exporter.
+//! Four-stage automated VEX evaluation pipeline, static call-graph reachability analysis,
+//! audited `.soveca/vex-policy.yaml` overlay, and multi-standard VEX exporters
+//! (OpenVEX v0.2.0, CycloneDX 1.7 VEX, OASIS CSAF 2.0 VEX).
+
+pub mod exporter;
+pub mod policy;
+pub mod reachability;
+
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use soveca_core::{
-    BomComponent, ComponentScope, InternalVex, SovecaResult, VexJustification, VexStatement,
-    VexStatus,
+    BomComponent, ComponentScope, InternalBom, InternalVex, SovecaResult, VexJustification,
+    VexStatement, VexStatus,
 };
-use soveca_vulndb::VulnerabilityAdvisory;
+use soveca_vulndb::{match_bom_against_store, VulnerabilityAdvisory, VulnerabilityStore};
+
+pub use exporter::{
+    export_csaf_2_0_vex_json, export_cyclonedx_1_7_vex_json, export_openvex_json, export_vex,
+    VexExportContext, VexFormat,
+};
+pub use policy::{VexPolicyFile, VexPolicyOverride};
+pub use reachability::{analyze_component_reachability, SourceReachabilityIndex};
 
 /// Stages of the deterministic 4-stage VEX evaluation pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,19 +61,56 @@ pub struct EvaluatedFinding {
     pub statement: VexStatement,
 }
 
-/// Evaluates an advisory against a scanned component using strict conservative CRA safety rules:
-///
-/// 1. Production builds (`!include_dev`) mark `ComponentScope::Dev` components as `not_affected`
-///    with justification `component_not_present`.
-/// 2. Confirmed unreachable symbols become `not_affected` with `vulnerable_code_not_in_execute_path`.
-/// 3. Uncertain dynamic dispatch (`call_user_func`, Reflection, dynamic imports) **never**
-///    suppresses an alert to `not_affected`; it conservatively yields `under_investigation`.
+/// Summary report returned by [`evaluate_bom_against_store`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VexEvaluationSummary {
+    pub vex: InternalVex,
+    pub findings: Vec<EvaluatedFinding>,
+    pub affected_count: usize,
+    pub under_investigation_count: usize,
+    pub not_affected_count: usize,
+    pub fixed_count: usize,
+}
+
+/// Evaluates an advisory against a scanned component using stages 1 & 2 (preserved API).
 #[must_use]
 pub fn evaluate_finding(
     component: &BomComponent,
     advisory: &VulnerabilityAdvisory,
     include_dev_in_release: bool,
     reachability: Option<&ReachabilityFinding>,
+    timestamp_utc: &str,
+) -> EvaluatedFinding {
+    evaluate_finding_full(
+        component,
+        advisory,
+        include_dev_in_release,
+        reachability,
+        None,
+        timestamp_utc,
+    )
+}
+
+/// Full 4-stage deterministic CRA VEX evaluation:
+///
+/// 1. **Stage 1 (Scope Gate):** Production builds (`!include_dev_in_release`) mark
+///    `ComponentScope::Dev` components as `not_affected` (`component_not_present`).
+/// 2. **Stage 3 (Patch / Mitigation Gate):** Checks whether an applied `composer-patches` entry
+///    explicitly references the CVE/advisory ID (yields `not_affected` with
+///    `inline_mitigations_already_exist`), or if the installed version is already >= `fixed_version`
+///    (yields `fixed`).
+/// 3. **Stage 4 (Audited Policy Overlay):** Non-expired `.soveca/vex-policy.yaml` override
+///    matching `(vulnerability_id, aliases, purl)` takes effect with full reviewer traceability.
+/// 4. **Stage 2 (Call-Graph Reachability):** Confirmed unreachable -> `not_affected`
+///    (`vulnerable_code_not_in_execute_path`); dynamic dispatch -> conservative
+///    `under_investigation`; reachable or unanalyzed -> `affected`.
+#[must_use]
+pub fn evaluate_finding_full(
+    component: &BomComponent,
+    advisory: &VulnerabilityAdvisory,
+    include_dev_in_release: bool,
+    reachability: Option<&ReachabilityFinding>,
+    policy: Option<&VexPolicyFile>,
     timestamp_utc: &str,
 ) -> EvaluatedFinding {
     // Stage 1: Dev dependency excluded from production artifact.
@@ -79,6 +131,76 @@ pub fn evaluate_finding(
         };
     }
 
+    // Stage 3: Patch / Fixed-version mitigation check.
+    if let Some(false) = advisory.is_version_before_fix(&component.version) {
+        let fix = advisory.fixed_version.as_deref().unwrap_or("patched");
+        return EvaluatedFinding {
+            decided_at: EvaluationStage::Stage3PatchMitigation,
+            statement: VexStatement {
+                vulnerability_id: advisory.id.clone(),
+                products: vec![component.purl.clone()],
+                status: VexStatus::Fixed,
+                justification: None,
+                impact_statement: format!(
+                    "Installed version {} meets or exceeds fixed version {}.",
+                    component.version, fix
+                ),
+                timestamp_utc: timestamp_utc.to_owned(),
+            },
+        };
+    }
+
+    if let Some(desc) = component.description.as_deref() {
+        let desc_upper = desc.to_ascii_uppercase();
+        let patched_by_composer = desc.contains("composer-patches:")
+            && (desc_upper.contains(&advisory.id.to_ascii_uppercase())
+                || advisory
+                    .aliases
+                    .iter()
+                    .any(|a| desc_upper.contains(&a.to_ascii_uppercase())));
+        if patched_by_composer {
+            return EvaluatedFinding {
+                decided_at: EvaluationStage::Stage3PatchMitigation,
+                statement: VexStatement {
+                    vulnerability_id: advisory.id.clone(),
+                    products: vec![component.purl.clone()],
+                    status: VexStatus::NotAffected,
+                    justification: Some(VexJustification::InlineMitigationsAlreadyExist),
+                    impact_statement: format!(
+                        "Component carries an applied composer-patches mitigation referencing {}.",
+                        advisory.id
+                    ),
+                    timestamp_utc: timestamp_utc.to_owned(),
+                },
+            };
+        }
+    }
+
+    // Stage 4: Audited non-expired policy overlay (`.soveca/vex-policy.yaml`).
+    if let Some(pol) = policy {
+        if let Some(ov) = pol.find_active_override(
+            &advisory.id,
+            &advisory.aliases,
+            &component.purl,
+            timestamp_utc,
+        ) {
+            return EvaluatedFinding {
+                decided_at: EvaluationStage::Stage4PolicyOverlay,
+                statement: VexStatement {
+                    vulnerability_id: advisory.id.clone(),
+                    products: vec![component.purl.clone()],
+                    status: ov.status,
+                    justification: ov.justification,
+                    impact_statement: format!(
+                        "{} [policy override approved by {}, valid until {}]",
+                        ov.impact_statement, ov.reviewer, ov.expires_at_utc
+                    ),
+                    timestamp_utc: timestamp_utc.to_owned(),
+                },
+            };
+        }
+    }
+
     // Stage 2: AST / Call-Graph reachability with conservative dynamic-dispatch fallback.
     if let Some(finding) = reachability {
         match finding {
@@ -91,7 +213,7 @@ pub fn evaluate_finding(
                         status: VexStatus::NotAffected,
                         justification: Some(VexJustification::VulnerableCodeNotInExecutePath),
                         impact_statement: format!(
-                            "Static AST reachability confirmed vulnerable symbol is unreachable: {evidence}"
+                            "Static call-graph reachability confirmed vulnerable code is unreachable: {evidence}"
                         ),
                         timestamp_utc: timestamp_utc.to_owned(),
                     },
@@ -141,94 +263,76 @@ pub fn evaluate_finding(
     }
 }
 
-#[derive(Serialize)]
-struct OpenVexDocument<'a> {
-    #[serde(rename = "@context")]
-    context: &'static str,
-    #[serde(rename = "@id")]
-    id: &'a str,
-    author: &'a str,
-    timestamp: &'a str,
-    version: u32,
-    tooling: &'static str,
-    statements: Vec<OpenVexStatement<'a>>,
-}
-
-#[derive(Serialize)]
-struct OpenVexStatement<'a> {
-    vulnerability: OpenVexVulnerability<'a>,
-    products: Vec<OpenVexProduct<'a>>,
-    status: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    justification: Option<&'a str>,
-    impact_statement: &'a str,
-    timestamp: &'a str,
-}
-
-#[derive(Serialize)]
-struct OpenVexVulnerability<'a> {
-    name: &'a str,
-}
-
-#[derive(Serialize)]
-struct OpenVexProduct<'a> {
-    #[serde(rename = "@id")]
-    id: &'a str,
-}
-
-const fn map_status(status: VexStatus) -> &'static str {
-    match status {
-        VexStatus::NotAffected => "not_affected",
-        VexStatus::Affected => "affected",
-        VexStatus::Fixed => "fixed",
-        VexStatus::UnderInvestigation => "under_investigation",
-    }
-}
-
-const fn map_justification(justification: VexJustification) -> &'static str {
-    match justification {
-        VexJustification::ComponentNotPresent => "component_not_present",
-        VexJustification::VulnerableCodeNotPresent => "vulnerable_code_not_present",
-        VexJustification::VulnerableCodeNotInExecutePath => "vulnerable_code_not_in_execute_path",
-        VexJustification::InlineMitigationsAlreadyExist => "inline_mitigations_already_exist",
-        VexJustification::VulnerableCodeCannotBeControlledByAdversary => {
-            "vulnerable_code_cannot_be_controlled_by_adversary"
-        }
-    }
-}
-
-/// Serializes an [`InternalVex`] container deterministically as OpenVEX v0.2.0 JSON.
+/// Evaluates an entire [`InternalBom`] against a [`VulnerabilityStore`], optionally performing
+/// call-graph reachability analysis over `src_root` and applying an audited [`VexPolicyFile`].
 ///
 /// # Errors
-/// Returns [`soveca_core::SovecaError::Json`] if serialization fails.
-pub fn export_openvex_json(vex: &InternalVex) -> SovecaResult<String> {
-    let doc = OpenVexDocument {
-        context: "https://openvex.dev/ns/v0.2.0",
-        id: &vex.id,
-        author: &vex.author,
-        timestamp: &vex.timestamp_utc,
-        version: 1,
-        tooling: "soveca",
-        statements: vex
-            .statements
-            .iter()
-            .map(|s| OpenVexStatement {
-                vulnerability: OpenVexVulnerability {
-                    name: &s.vulnerability_id,
-                },
-                products: s
-                    .products
-                    .iter()
-                    .map(|p| OpenVexProduct { id: p })
-                    .collect(),
-                status: map_status(s.status),
-                justification: s.justification.map(map_justification),
-                impact_statement: &s.impact_statement,
-                timestamp: &s.timestamp_utc,
-            })
-            .collect(),
+/// Returns [`soveca_core::SovecaError`] if vulnerability lookup or source scanning fails.
+pub fn evaluate_bom_against_store(
+    bom: &InternalBom,
+    store: &dyn VulnerabilityStore,
+    src_root: Option<&Path>,
+    policy: Option<&VexPolicyFile>,
+    include_dev_in_release: bool,
+    author: &str,
+    timestamp_utc: &str,
+) -> SovecaResult<VexEvaluationSummary> {
+    let matches = match_bom_against_store(bom, store)?;
+    let reach_index = match src_root {
+        Some(dir) if dir.is_dir() => Some(SourceReachabilityIndex::build(dir)?),
+        _ => None,
     };
-    Ok(serde_json::to_string_pretty(&doc)?)
+
+    let mut findings = Vec::with_capacity(matches.len());
+    let mut statements = Vec::with_capacity(matches.len());
+    let mut affected_count = 0usize;
+    let mut under_investigation_count = 0usize;
+    let mut not_affected_count = 0usize;
+    let mut fixed_count = 0usize;
+
+    for m in &matches {
+        let reach = reach_index
+            .as_ref()
+            .map(|idx| idx.evaluate_component(&m.component, &[]));
+        let eval = evaluate_finding_full(
+            &m.component,
+            &m.advisory,
+            include_dev_in_release,
+            reach.as_ref(),
+            policy,
+            timestamp_utc,
+        );
+        match eval.statement.status {
+            VexStatus::Affected => affected_count += 1,
+            VexStatus::UnderInvestigation => under_investigation_count += 1,
+            VexStatus::NotAffected => not_affected_count += 1,
+            VexStatus::Fixed => fixed_count += 1,
+        }
+        statements.push(eval.statement.clone());
+        findings.push(eval);
+    }
+
+    let doc_id = format!(
+        "https://www.ppc.at/vex/{}",
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!("{}|{}", bom.serial_number, timestamp_utc).as_bytes()
+        )
+    );
+
+    Ok(VexEvaluationSummary {
+        vex: InternalVex {
+            id: doc_id,
+            author: author.to_owned(),
+            timestamp_utc: timestamp_utc.to_owned(),
+            statements,
+        },
+        findings,
+        affected_count,
+        under_investigation_count,
+        not_affected_count,
+        fixed_count,
+    })
 }
 
 #[cfg(test)]
@@ -300,7 +404,111 @@ mod tests {
     }
 
     #[test]
-    fn openvex_export_serializes_valid_v020_document() -> Result<(), Box<dyn std::error::Error>> {
+    fn php_call_graph_distinguishes_reachable_unreachable_and_dynamic(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Reachable via import
+        let tmp_reach = tempfile::tempdir()?;
+        std::fs::write(
+            tmp_reach.path().join("index.php"),
+            "<?php\nuse Vendor\\Mailer\\SmtpClient;\nfunction send() { SmtpClient::send(); }\n",
+        )?;
+        let r1 = analyze_component_reachability(
+            tmp_reach.path(),
+            &sample_component(ComponentScope::Runtime),
+            &[],
+        )?;
+        assert!(matches!(r1, ReachabilityFinding::Reachable { .. }));
+
+        // 2. Unreachable clean source tree
+        let tmp_clean = tempfile::tempdir()?;
+        std::fs::write(
+            tmp_clean.path().join("index.php"),
+            "<?php\nfunction hello() { return 'ok'; }\n",
+        )?;
+        let r2 = analyze_component_reachability(
+            tmp_clean.path(),
+            &sample_component(ComponentScope::Runtime),
+            &[],
+        )?;
+        assert!(matches!(r2, ReachabilityFinding::Unreachable { .. }));
+
+        // 3. Dynamic dispatch -> conservative fallback
+        let tmp_dyn = tempfile::tempdir()?;
+        std::fs::write(
+            tmp_dyn.path().join("dispatcher.php"),
+            "<?php\nfunction run($cb) { return call_user_func($cb); }\n",
+        )?;
+        let r3 = analyze_component_reachability(
+            tmp_dyn.path(),
+            &sample_component(ComponentScope::Runtime),
+            &[],
+        )?;
+        assert!(matches!(
+            r3,
+            ReachabilityFinding::DynamicDispatchUncertain { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn stage4_policy_respects_expiration_and_stage3_detects_composer_patches(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let policy = VexPolicyFile::from_yaml_str(
+            r#"
+version: 1
+overrides:
+  - vulnerability_id: CVE-2026-55555
+    purl_prefix: pkg:composer/vendor/mailer
+    status: not_affected
+    justification: inline_mitigations_already_exist
+    impact_statement: "Reverse proxy strips CR/LF headers before reaching mailer."
+    reviewer: "Wolfgang Preier"
+    expires_at_utc: "2027-06-01T00:00:00Z"
+"#,
+        )?;
+
+        // Before expiration -> policy applies
+        let active = evaluate_finding_full(
+            &sample_component(ComponentScope::Runtime),
+            &sample_advisory(),
+            false,
+            None,
+            Some(&policy),
+            "2026-12-09T09:00:00Z",
+        );
+        assert_eq!(active.decided_at, EvaluationStage::Stage4PolicyOverlay);
+        assert_eq!(active.statement.status, VexStatus::NotAffected);
+
+        // After expiration -> policy is ignored, falls back to Affected
+        let expired = evaluate_finding_full(
+            &sample_component(ComponentScope::Runtime),
+            &sample_advisory(),
+            false,
+            None,
+            Some(&policy),
+            "2027-07-01T00:00:00Z",
+        );
+        assert_eq!(expired.statement.status, VexStatus::Affected);
+
+        // Stage 3 composer-patches mitigation
+        let mut patched_comp = sample_component(ComponentScope::Runtime);
+        patched_comp.description =
+            Some("composer-patches: Fix CVE-2026-55555 SMTP injection".to_owned());
+        let patched = evaluate_finding_full(
+            &patched_comp,
+            &sample_advisory(),
+            false,
+            None,
+            None,
+            "2026-12-09T09:00:00Z",
+        );
+        assert_eq!(patched.decided_at, EvaluationStage::Stage3PatchMitigation);
+        assert_eq!(patched.statement.status, VexStatus::NotAffected);
+        Ok(())
+    }
+
+    #[test]
+    fn exports_openvex_cyclonedx_vex_and_csaf_2_0_vex() -> Result<(), Box<dyn std::error::Error>> {
         let eval = evaluate_finding(
             &sample_component(ComponentScope::Dev),
             &sample_advisory(),
@@ -314,12 +522,35 @@ mod tests {
             timestamp_utc: "2026-12-09T09:00:00Z".to_owned(),
             statements: vec![eval.statement],
         };
-        let json_str = export_openvex_json(&vex)?;
-        let val: serde_json::Value = serde_json::from_str(&json_str)?;
-        assert_eq!(val["@context"], "https://openvex.dev/ns/v0.2.0");
-        assert_eq!(val["statements"][0]["status"], "not_affected");
+        let ctx = VexExportContext {
+            linked_sbom_serial: Some("urn:uuid:11111111-2222-3333-4444-555555555555".to_owned()),
+            ..VexExportContext::default()
+        };
+
+        let openvex = export_vex(&vex, VexFormat::OpenVex020, &ctx)?;
+        let ov: serde_json::Value = serde_json::from_str(&openvex)?;
+        assert_eq!(ov["@context"], "https://openvex.dev/ns/v0.2.0");
+        assert_eq!(ov["statements"][0]["status"], "not_affected");
+
+        let cdx = export_vex(&vex, VexFormat::CycloneDx17Vex, &ctx)?;
+        let cv: serde_json::Value = serde_json::from_str(&cdx)?;
+        assert_eq!(cv["bomFormat"], "CycloneDX");
+        assert_eq!(cv["specVersion"], "1.7");
         assert_eq!(
-            val["statements"][0]["justification"],
+            cv["vulnerabilities"][0]["analysis"]["state"],
+            "not_affected"
+        );
+        assert!(cv["vulnerabilities"][0]["affects"][0]["ref"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("urn:cdx:11111111-2222-3333-4444-555555555555/1#"));
+
+        let csaf = export_vex(&vex, VexFormat::Csaf20Vex, &ctx)?;
+        let cs: serde_json::Value = serde_json::from_str(&csaf)?;
+        assert_eq!(cs["document"]["category"], "csaf_vex");
+        assert_eq!(cs["document"]["csaf_version"], "2.0");
+        assert_eq!(
+            cs["vulnerabilities"][0]["flags"][0]["label"],
             "component_not_present"
         );
         Ok(())

@@ -10,9 +10,13 @@ use std::process::ExitCode as StdExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use soveca_api::ServeOptions;
-use soveca_attest::verify_statement_subjects;
+use soveca_attest::{
+    generate_keypair_pem, sign_artifact_bundle, verify_sigstore_bundle, verify_statement_subjects,
+    KeyAlgorithm, SigstoreBundle,
+};
 use soveca_core::{
-    ArtifactDigests, ExitCode, ReportLanguage, SovecaConfig, SovecaError, SovecaResult,
+    ArtifactDigests, BomComponent, ComponentScope, ExitCode, InternalBom, ReportLanguage,
+    SovecaConfig, SovecaError, SovecaResult,
 };
 use soveca_cra::{
     render_csaf_provider_metadata, render_security_txt, AnnexViiDossierSummary, AwarenessLogEntry,
@@ -22,6 +26,10 @@ use soveca_regcorpus::baseline_corpus;
 use soveca_sbom::{
     export_cyclonedx_1_7_json, export_sbom, validate_sbom_strict_or_err, ProjectScanner, SbomFormat,
 };
+use soveca_vex::{
+    evaluate_bom_against_store, export_vex, VexExportContext, VexFormat, VexPolicyFile,
+};
+use soveca_vulndb::{sync_default_feeds, LocalVulnDb};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -122,17 +130,77 @@ enum SbomCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliVexFormat {
+    /// OpenVEX v0.2.0 JSON
+    Openvex,
+    /// Separate OWASP CycloneDX 1.7 VEX JSON (linked to SBOM via urn:cdx:)
+    CdxVex,
+    /// OASIS CSAF 2.0 VEX JSON (profile csaf_vex)
+    CsafVex,
+}
+
+impl From<CliVexFormat> for VexFormat {
+    fn from(value: CliVexFormat) -> Self {
+        match value {
+            CliVexFormat::Openvex => Self::OpenVex020,
+            CliVexFormat::CdxVex => Self::CycloneDx17Vex,
+            CliVexFormat::CsafVex => Self::Csaf20Vex,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliKeyAlg {
+    /// RFC 8032 Ed25519 (recommended default)
+    Ed25519,
+    /// NIST P-256 ECDSA
+    EcdsaP256,
+}
+
+impl From<CliKeyAlg> for KeyAlgorithm {
+    fn from(value: CliKeyAlg) -> Self {
+        match value {
+            CliKeyAlg::Ed25519 => Self::Ed25519,
+            CliKeyAlg::EcdsaP256 => Self::EcdsaP256,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum DbCommand {
-    /// Synchronize local SQLite vulnerability cache from OSV, EUVD, GCVE, KEV, EPSS
-    Sync,
-    /// Export signed offline vulnerability snapshot archive
+    /// Synchronize local vulnerability cache from OSV, ENISA EUVD, CISA KEV & FIRST EPSS
+    Sync {
+        /// Optional path to local vulnerability database (defaults to .soveca/vulndb.redb)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional CycloneDX JSON SBOM whose component PURLs are queried against OSV.dev
+        #[arg(long)]
+        sbom: Option<PathBuf>,
+    },
+    /// Show statistics for the local vulnerability cache
+    Status {
+        /// Optional path to local vulnerability database
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Export integrity-verified gzipped offline vulnerability snapshot archive
     Export {
+        /// Output snapshot archive path (e.g., vulndb-snapshot.json.gz)
         #[arg(long)]
         out: PathBuf,
+        /// Optional path to local vulnerability database
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
-    /// Import signed offline vulnerability snapshot archive (air-gapped mode)
-    Import { archive: PathBuf },
+    /// Import and verify offline vulnerability snapshot archive (air-gapped mode)
+    Import {
+        /// Path to exported snapshot archive (.json.gz or .json)
+        archive: PathBuf,
+        /// Optional path to local vulnerability database
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -153,30 +221,84 @@ enum RegCommand {
 
 #[derive(Debug, Subcommand)]
 enum VexCommand {
-    /// Evaluate advisories against a generated SBOM using 4-stage reachability analysis
+    /// Evaluate advisories against a generated SBOM using the 4-stage VEX reachability pipeline
     Evaluate {
+        /// Path to CycloneDX JSON SBOM file
         #[arg(long)]
         sbom: PathBuf,
+        /// Optional path to local vulnerability database (defaults to .soveca/vulndb.redb)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional project source directory for Stage 2 static call-graph reachability analysis
         #[arg(long)]
         src: Option<PathBuf>,
+        /// Optional audited .soveca/vex-policy.yaml file for Stage 4 overrides
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// VEX output format (`openvex`, `cdx-vex`, or `csaf-vex`)
+        #[arg(long, value_enum, default_value = "openvex")]
+        format: CliVexFormat,
+        /// Write VEX document to file instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Treat dev dependencies as deployed in release
+        #[arg(long)]
+        include_dev: bool,
+        /// Return Exit Code 1 if any evaluated finding remains `affected`
+        #[arg(long)]
+        fail_on_affected: bool,
+        /// Optional path to soveca.yaml configuration
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 enum AttestCommand {
-    /// Sign SBOM/VEX payload as in-toto DSSE Sigstore bundle
+    /// Generate a local PKCS#8 PEM signing keypair (Ed25519 or ECDSA P-256)
+    Keygen {
+        /// Key algorithm (`ed25519` or `ecdsa-p256`)
+        #[arg(long, value_enum, default_value = "ed25519")]
+        alg: CliKeyAlg,
+        /// Output directory where `soveca.key.pem` and `soveca.pub.pem` will be created
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+    /// Sign an SBOM/VEX artifact into a Dual-Mode `.sigstore.json` bundle (in-toto v1 + DSSE PAE)
     Sign {
+        /// Target artifact file to bind via SHA-256 & SHA-512 subjects
         #[arg(long)]
         target: PathBuf,
+        /// Path to PKCS#8 PEM private signing key (Ed25519 or ECDSA P-256)
+        #[arg(long)]
+        key: PathBuf,
+        /// Optional JSON file to embed as the in-toto predicate body
+        #[arg(long)]
+        predicate: Option<PathBuf>,
+        /// in-toto predicateType URI
+        #[arg(long, default_value = "https://soveca.ppc.at/attestation/v1")]
+        predicate_type: String,
+        /// Logical subject name (defaults to target filename)
+        #[arg(long)]
+        subject_name: Option<String>,
+        /// Output path for `.sigstore.json` bundle (stdout if omitted)
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
-    /// Verify an in-toto v1 statement's cryptographic subject digests against a target artifact
+    /// Verify a `.sigstore.json` bundle (full 4-stage crypto + subject verification) or standalone in-toto v1 statement
     Verify {
         /// Path to target artifact file (e.g., sbom.cdx.json)
         #[arg(long)]
         target: PathBuf,
-        /// Path to in-toto Statement v1 JSON file
+        /// Path to `.sigstore.json` Sigstore Bundle v0.3 file
         #[arg(long)]
-        statement: PathBuf,
+        bundle: Option<PathBuf>,
+        /// Path to trusted SPKI PEM public key (required when verifying `--bundle`)
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        /// Path to standalone in-toto Statement v1 JSON file (legacy/subject-only mode)
+        #[arg(long)]
+        statement: Option<PathBuf>,
         /// Logical subject name expected in statement.subject[] (defaults to target filename)
         #[arg(long)]
         subject_name: Option<String>,
@@ -303,6 +425,91 @@ fn load_config(config_path: Option<&PathBuf>) -> SovecaResult<SovecaConfig> {
     }
 }
 
+fn resolve_timestamp_utc() -> String {
+    std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .unwrap_or_else(chrono::Utc::now)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn load_bom_from_cdx_json(sbom_path: &PathBuf, cfg: &SovecaConfig) -> SovecaResult<InternalBom> {
+    let raw = std::fs::read_to_string(sbom_path)?;
+    let val: serde_json::Value = serde_json::from_str(&raw)?;
+    let serial_number = val
+        .get("serialNumber")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("urn:uuid:00000000-0000-0000-0000-000000000000")
+        .to_owned();
+    let created_at_utc = val
+        .pointer("/metadata/timestamp")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("2026-12-09T00:00:00Z")
+        .to_owned();
+
+    let mut components = Vec::new();
+    if let Some(arr) = val.get("components").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            let purl = item
+                .get("purl")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if purl.is_empty() {
+                continue;
+            }
+            let scope = match item.get("scope").and_then(serde_json::Value::as_str) {
+                Some("excluded") => ComponentScope::Dev,
+                Some("optional") => ComponentScope::Optional,
+                _ => ComponentScope::Runtime,
+            };
+            components.push(BomComponent {
+                bom_ref: item
+                    .get("bom-ref")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                name: item
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                version: item
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                purl,
+                scope,
+                licenses: Vec::new(),
+                sha256: None,
+                sha512: None,
+                supplier: item
+                    .pointer("/supplier/name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
+                description: item
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
+            });
+        }
+    }
+
+    Ok(InternalBom {
+        serial_number,
+        spec_version: "1.7".to_owned(),
+        created_at_utc,
+        tool_name: "soveca".to_owned(),
+        tool_version: env!("CARGO_PKG_VERSION").to_owned(),
+        manufacturer: cfg.product.manufacturer.clone(),
+        authors: cfg.product.authors.clone(),
+        components,
+        dependencies: Vec::new(),
+    })
+}
+
 fn write_or_print(out: Option<&PathBuf>, content: &str) -> SovecaResult<()> {
     match out {
         Some(path) => {
@@ -386,93 +593,122 @@ fn run(cli: Cli) -> SovecaResult<()> {
             }
         },
         TopCommand::Db { action } => match action {
-            DbCommand::Sync | DbCommand::Export { .. } | DbCommand::Import { .. } => {
-                Err(SovecaError::Other(
-                    "federated SQLite vulnerability store CLI sync/export/import is scheduled for Phase 2 (AP 2.1); core store trait is available in crate 'soveca-vulndb'".to_owned(),
-                ))
+            DbCommand::Sync { db, sbom } => {
+                let db_path = db.unwrap_or_else(LocalVulnDb::default_path);
+                let mut store = LocalVulnDb::open(&db_path)?;
+                let purls: Vec<String> = match sbom {
+                    Some(sbom_path) => {
+                        let bom = load_bom_from_cdx_json(&sbom_path, &SovecaConfig::default())?;
+                        bom.components.into_iter().map(|c| c.purl).collect()
+                    }
+                    None => Vec::new(),
+                };
+                let rt = tokio::runtime::Runtime::new()?;
+                let report = rt.block_on(sync_default_feeds(&mut store, &purls))?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                Ok(())
+            }
+            DbCommand::Status { db } => {
+                let db_path = db.unwrap_or_else(LocalVulnDb::default_path);
+                let store = LocalVulnDb::open(&db_path)?;
+                let stats = store.stats()?;
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+                Ok(())
+            }
+            DbCommand::Export { out, db } => {
+                let db_path = db.unwrap_or_else(LocalVulnDb::default_path);
+                let store = LocalVulnDb::open(&db_path)?;
+                let ts = resolve_timestamp_utc();
+                let report = store.export_snapshot(&out, &ts)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                Ok(())
+            }
+            DbCommand::Import { archive, db } => {
+                let db_path = db.unwrap_or_else(LocalVulnDb::default_path);
+                let mut store = LocalVulnDb::open(&db_path)?;
+                let report = store.import_snapshot(&archive)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                Ok(())
             }
         },
         TopCommand::Vex { action } => match action {
-            VexCommand::Evaluate { sbom, src: _ } => {
-                let raw_sbom = std::fs::read_to_string(&sbom)?;
-                let sbom_val: serde_json::Value = serde_json::from_str(&raw_sbom)?;
-                let store = soveca_vulndb::InMemoryVulnStore::default();
-                let now_utc =
-                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                let mut statements = Vec::new();
-
-                if let Some(components) = sbom_val.get("components").and_then(|c| c.as_array()) {
-                    for item in components {
-                        let purl = item
-                            .get("purl")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_owned();
-                        if purl.is_empty() {
-                            continue;
-                        }
-                        let advisories =
-                            soveca_vulndb::VulnerabilityStore::query_by_purl(
-                                &store,
-                                &soveca_vulndb::VulnQuery { purl: purl.clone() },
-                            )?;
-                        if advisories.is_empty() {
-                            continue;
-                        }
-                        let comp = soveca_core::BomComponent {
-                            bom_ref: item
-                                .get("bom-ref")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_owned(),
-                            name: item
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_owned(),
-                            version: item
-                                .get("version")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_owned(),
-                            purl,
-                            scope: soveca_core::ComponentScope::Runtime,
-                            licenses: Vec::new(),
-                            sha256: None,
-                            sha512: None,
-                            supplier: None,
-                            description: None,
-                        };
-                        for adv in &advisories {
-                            let eval =
-                                soveca_vex::evaluate_finding(&comp, adv, false, None, &now_utc);
-                            statements.push(eval.statement);
-                        }
-                    }
-                }
-
-                let vex = soveca_core::InternalVex {
-                    id: "urn:soveca:vex:local".to_owned(),
-                    author: "Wolfgang Preier <preier@ppc.at>".to_owned(),
-                    timestamp_utc: now_utc,
-                    statements,
+            VexCommand::Evaluate {
+                sbom,
+                db,
+                src,
+                policy,
+                format,
+                out,
+                include_dev,
+                fail_on_affected,
+                config,
+            } => {
+                let cfg = load_config(config.as_ref())?;
+                let bom = load_bom_from_cdx_json(&sbom, &cfg)?;
+                let db_path = db.unwrap_or_else(LocalVulnDb::default_path);
+                let store = LocalVulnDb::open(&db_path)?;
+                let policy_file = match policy {
+                    Some(p) => Some(VexPolicyFile::from_yaml_file(&p)?),
+                    None => None,
                 };
-                println!("{}", soveca_vex::export_openvex_json(&vex)?);
+                let now_utc = resolve_timestamp_utc();
+                let author = format!(
+                    "{} <{}>",
+                    cfg.product.manufacturer.name, cfg.product.manufacturer.email
+                );
+                let summary = evaluate_bom_against_store(
+                    &bom,
+                    &store,
+                    src.as_deref(),
+                    policy_file.as_ref(),
+                    include_dev,
+                    &author,
+                    &now_utc,
+                )?;
+                let ctx = VexExportContext {
+                    linked_sbom_serial: Some(bom.serial_number.clone()),
+                    publisher_name: cfg.product.manufacturer.name.clone(),
+                    publisher_namespace: cfg.product.manufacturer.website.clone(),
+                    document_title: format!("SOVECA VEX Assessment — {}", cfg.product.name),
+                };
+                let rendered = export_vex(&summary.vex, format.into(), &ctx)?;
+                write_or_print(out.as_ref(), &rendered)?;
+                if fail_on_affected && summary.affected_count > 0 {
+                    return Err(SovecaError::PolicyViolation(format!(
+                        "{} affected vulnerability finding(s) remain after 4-stage VEX evaluation",
+                        summary.affected_count
+                    )));
+                }
                 Ok(())
             }
         },
         TopCommand::Attest { action } => match action {
-            AttestCommand::Sign { .. } => Err(SovecaError::Other(
-                "DSSE signing CLI is scheduled for Phase 2 (AP 2.4); hardened subject verification is already active via 'soveca attest verify'".to_owned(),
-            )),
-            AttestCommand::Verify {
+            AttestCommand::Keygen { alg, out_dir } => {
+                let kp = generate_keypair_pem(alg.into())?;
+                std::fs::create_dir_all(&out_dir)?;
+                let priv_path = out_dir.join("soveca.key.pem");
+                let pub_path = out_dir.join("soveca.pub.pem");
+                std::fs::write(&priv_path, &kp.private_key_pem)?;
+                std::fs::write(&pub_path, &kp.public_key_pem)?;
+                let info = serde_json::json!({
+                    "algorithm": kp.algorithm,
+                    "key_id": kp.key_id,
+                    "private_key": priv_path.display().to_string(),
+                    "public_key": pub_path.display().to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&info)?);
+                Ok(())
+            }
+            AttestCommand::Sign {
                 target,
-                statement,
+                key,
+                predicate,
+                predicate_type,
                 subject_name,
+                out,
             } => {
                 let artifact_bytes = std::fs::read(&target)?;
-                let stmt_raw = std::fs::read_to_string(&statement)?;
-                let stmt: soveca_attest::InTotoStatementV1 = serde_json::from_str(&stmt_raw)?;
+                let key_pem = std::fs::read_to_string(&key)?;
                 let logical_name = match subject_name {
                     Some(n) => n,
                     None => target
@@ -483,9 +719,74 @@ fn run(cli: Cli) -> SovecaResult<()> {
                         })?
                         .to_owned(),
                 };
-                let digests = verify_statement_subjects(&logical_name, &artifact_bytes, &stmt)?;
-                println!("{}", serde_json::to_string_pretty(&digests)?);
+                let pred_value = match predicate {
+                    Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
+                    None => serde_json::json!({
+                        "tool": "soveca",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "target": logical_name,
+                    }),
+                };
+                let ts = resolve_timestamp_utc();
+                let bundle = sign_artifact_bundle(
+                    &logical_name,
+                    &artifact_bytes,
+                    &predicate_type,
+                    pred_value,
+                    &key_pem,
+                    &ts,
+                )?;
+                let json = serde_json::to_string_pretty(&bundle)?;
+                write_or_print(out.as_ref(), &json)?;
                 Ok(())
+            }
+            AttestCommand::Verify {
+                target,
+                bundle,
+                pubkey,
+                statement,
+                subject_name,
+            } => {
+                let artifact_bytes = std::fs::read(&target)?;
+                let logical_name = match subject_name {
+                    Some(n) => n,
+                    None => target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or_else(|| {
+                            SovecaError::InvalidInput("cannot determine target file name".to_owned())
+                        })?
+                        .to_owned(),
+                };
+                if let Some(bundle_path) = bundle {
+                    let pubkey_path = pubkey.ok_or_else(|| {
+                        SovecaError::InvalidInput(
+                            "--pubkey <public.pem> is required when verifying --bundle".to_owned(),
+                        )
+                    })?;
+                    let bundle_raw = std::fs::read_to_string(&bundle_path)?;
+                    let parsed_bundle: SigstoreBundle = serde_json::from_str(&bundle_raw)?;
+                    let pub_pem = std::fs::read_to_string(&pubkey_path)?;
+                    let report = verify_sigstore_bundle(
+                        &logical_name,
+                        &artifact_bytes,
+                        &parsed_bundle,
+                        &pub_pem,
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    Ok(())
+                } else if let Some(stmt_path) = statement {
+                    let stmt_raw = std::fs::read_to_string(&stmt_path)?;
+                    let stmt: soveca_attest::InTotoStatementV1 = serde_json::from_str(&stmt_raw)?;
+                    let digests = verify_statement_subjects(&logical_name, &artifact_bytes, &stmt)?;
+                    println!("{}", serde_json::to_string_pretty(&digests)?);
+                    Ok(())
+                } else {
+                    Err(SovecaError::InvalidInput(
+                        "provide either --bundle <file> --pubkey <pem> or --statement <in-toto.json>"
+                            .to_owned(),
+                    ))
+                }
             }
         },
         TopCommand::Cra { action } => match action {

@@ -4,6 +4,24 @@ All notable changes to **SOVECA — Open CRA & VEX Compliance Engine (OCVCE)** a
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] — 2026-12-09
+
+### Added
+- **Local Federated Vulnerability Cache & Air-Gapped Snapshots (`soveca-vulndb`):**
+  - Pure-Rust embedded ACID database (`LocalVulnDb` backed by `redb`) with prefix-indexed PURL lookup and alias index for KEV/EPSS enrichment.
+  - Federated feed parsers for **OSV.dev**, **ENISA EUVD**, **CIRCL GCVE**, **CISA KEV**, **FIRST EPSS**, **GHSA**, and **FriendsOfPHP** plus async HTTPS synchronization (`soveca db sync [--sbom <sbom.cdx.json>]`).
+  - Integrity-verified gzipped offline snapshot archives (`soveca db export` / `soveca db import`) with 128 MiB decompression guard and mandatory SHA-256 + SHA-512 payload verification (`ExitCode::CryptoVerificationError` on tampering).
+  - Flexible version-range matcher (`>=`, `<=`, `<`, `>`, `==`, `||`) and deterministic SBOM-to-VulnDB correlator.
+- **4-Stage Automated VEX Engine & Multi-Format Exporters (`soveca-vex`):**
+  - Stage 1 (Scope/Dev Gate), Stage 2 (Pure-Rust `petgraph` call-graph reachability analyzer for PHP, JS/TS & Python with conservative CRA dynamic-dispatch fallback yielding `under_investigation`), Stage 3 (Fixed-version & `composer-patches` mitigation detection), and Stage 4 (Audited `.soveca/vex-policy.yaml` overlay with mandatory RFC 3339 expiration enforcement).
+  - Multi-standard VEX exporters: **OpenVEX v0.2.0** (`--format openvex`), separate **CycloneDX 1.7 VEX** linked via `urn:cdx:` BOM-Link (`--format cdx-vex`), and **OASIS CSAF 2.0 VEX** (`--format csaf-vex`).
+- **Dual-Mode Sigstore Attestation (`soveca-attest`):**
+  - Pure-Rust **Ed25519** (RFC 8032) and **ECDSA P-256** (FIPS 186-4) PKCS#8 PEM keypair generation (`soveca attest keygen`), DSSE v1 Pre-Authentication Encoding (`PAE`), and `.sigstore.json` Sigstore Bundle v0.3 signing (`soveca attest sign`).
+  - Hardened 4-stage bundle verification (`soveca attest verify --bundle ... --pubkey ...`): envelope schema -> verification material / key fingerprint / keyless-OIDC guard -> cryptographic DSSE PAE signature -> `in-toto` v1 SHA-256 & SHA-512 subject-digest binding (`ExitCode::CryptoVerificationError` / exit code `3` on any discrepancy).
+- **End-to-End CLI Pipeline & Integration Tests:**
+  - Wired `soveca db sync|status|export|import`, `soveca vex evaluate [--src] [--policy] [--format] [--fail-on-affected]`, and `soveca attest keygen|sign|verify`.
+  - Added full end-to-end Phase 2 integration test exercising SBOM -> VulnDB snapshot export/import -> call-graph reachability VEX -> OpenVEX/CDX-VEX/CSAF-VEX export -> Ed25519 signing -> verification & tamper rejection.
+
 ## [0.2.0] — 2026-12-09
 
 ### Added

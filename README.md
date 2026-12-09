@@ -5,7 +5,7 @@
 
 **SOVECA** is a 100% decentralized, local-first, memory-safe **Rust** toolkit that automates **SBOM generation**, **VEX triage**, **cryptographic attestation**, and **EU Cyber Resilience Act (CRA)** compliance for web, CMS, e-commerce, and helpdesk software stacks (PHP, JavaScript/Node.js, Python).
 
-- **Current Version:** `0.2.0` (Multi-Format SBOM Engine, Polyglot PHP/JS/Python Scanners, WordPress & Shopware 6 Adapters)
+- **Current Version:** `0.3.0` (Polyglot SBOM Engine + Federated Local VulnDB + 4-Stage VEX Reachability + Dual-Mode Sigstore Attestation)
 - **License:** [Apache License 2.0](https://github.com/WPreier/SOVECA/blob/main/LICENSE) (`SPDX-License-Identifier: Apache-2.0`)
 - **Manufacturer (EU CRA) & Lead Author:** Wolfgang Preier, Sportplatzgasse 3, 7441 Pilgersdorf, Austria — [https://www.ppc.at](https://www.ppc.at) · [preier@ppc.at](mailto:preier@ppc.at) · `+43 664 8585826`
 - **Co-Author:** Antigravity
@@ -23,14 +23,14 @@
 
 ## Workspace Architecture (`crates/`)
 
-| Crate | Responsibility | Status (`0.2.0`) |
+| Crate | Responsibility | Status (`0.3.0`) |
 | --- | --- | --- |
 | `soveca-core` | Canonical `InternalBom`, `InternalVex`, CRA models, digests, `soveca.yaml` parser, CI/CD `ExitCode` (`0`–`4`) | Implemented & Tested |
 | `soveca-regcorpus` | 14-document regulatory baseline, 4-tier Lex-Superior conflict resolver, freshness TTL monitor | Implemented & Tested |
 | `soveca-sbom` | Polyglot `ProjectScanner` (PHP, JS/Node, Python), WordPress/WooCommerce & Shopware 6 adapters, CycloneDX 1.7 JSON/XML & SPDX 3.0.1 JSON-LD exporters, BSI TR-03183-2 / CISA 2026 strict validator | Implemented & Tested |
-| `soveca-vulndb` | Federated cache traits (`OSV`, `ENISA EUVD`, `CIRCL GCVE`, `CISA KEV`, `EPSS`, `GHSA`) + `InMemoryVulnStore` | Baseline Interface |
-| `soveca-vex` | 4-stage VEX evaluator (scope gate, conservative dynamic-dispatch fallback) & OpenVEX v0.2.0 exporter | Core Logic & Exporter |
-| `soveca-attest` | Dual-mode Sigstore types (`local-key`, `keyless-oidc`) & hardened `in-toto` v1 subject-digest verifier | Verifier Active |
+| `soveca-vulndb` | Pure-Rust ACID `LocalVulnDb` (`redb`), feed parsers & sync (`OSV`, `ENISA EUVD`, `CIRCL GCVE`, `CISA KEV`, `EPSS`, `GHSA`, `FriendsOfPHP`), SHA-256/SHA-512 verified gzipped air-gapped snapshots, SemVer/range matcher | Implemented & Tested |
+| `soveca-vex` | 4-stage VEX engine (`petgraph` call-graph reachability for PHP/JS/Python with conservative dynamic-dispatch fallback, `composer-patches` detection, `.soveca/vex-policy.yaml`) & OpenVEX v0.2.0 / CycloneDX 1.7 VEX / OASIS CSAF 2.0 VEX exporters | Implemented & Tested |
+| `soveca-attest` | Dual-Mode Sigstore Bundle v0.3 (`Ed25519` & `ECDSA P-256`), DSSE v1 PAE signing, and 4-stage hardened `in-toto` v1 subject-digest binding verifier | Implemented & Tested |
 | `soveca-cra` | Bilingual Annex VII dossiers (`--lang de\|en`), hash-chained Art. 14 awareness log, DelVO `2026/881` embargo gate, `.well-known` generators | Implemented & Tested |
 | `soveca-api` | Decentralized `axum` REST server (`127.0.0.1:8443` default, loopback safety guard) | Health & Reg Endpoints |
 | `soveca-cli` | Single-binary CLI entrypoint (`soveca`) tying all workspace crates together | Implemented & Tested |
@@ -60,6 +60,20 @@ cargo run -p soveca-cli -- sbom generate ./path/to/project --format spdx-json --
 
 # Validate any SBOM (CDX JSON/XML or SPDX 3.0.1 JSON-LD) strictly against BSI TR-03183-2 (Exit Code 2 on violations)
 cargo run -p soveca-cli -- sbom validate ./sbom.cdx.json --bsi-strict
+
+# Synchronize local offline vulnerability cache & export/import air-gapped snapshots
+cargo run -p soveca-cli -- db sync --sbom ./sbom.cdx.json
+cargo run -p soveca-cli -- db export --out ./vulndb-snapshot.json.gz
+cargo run -p soveca-cli -- db import ./vulndb-snapshot.json.gz
+
+# Run 4-stage VEX reachability evaluation (OpenVEX v0.2.0, CycloneDX 1.7 VEX, or OASIS CSAF 2.0 VEX)
+cargo run -p soveca-cli -- vex evaluate --sbom ./sbom.cdx.json --src ./path/to/project --format openvex --out ./vex.openvex.json
+cargo run -p soveca-cli -- vex evaluate --sbom ./sbom.cdx.json --src ./path/to/project --format csaf-vex --out ./vex.csaf.json
+
+# Generate local Ed25519 keypair, sign VEX/SBOM as .sigstore.json, and verify all 4 cryptographic stages
+cargo run -p soveca-cli -- attest keygen --alg ed25519 --out-dir ./keys
+cargo run -p soveca-cli -- attest sign --target ./vex.openvex.json --key ./keys/soveca.key.pem --out ./vex.openvex.json.sigstore.json
+cargo run -p soveca-cli -- attest verify --target ./vex.openvex.json --bundle ./vex.openvex.json.sigstore.json --pubkey ./keys/soveca.pub.pem
 
 # Render a bilingual CRA Annex VII Technical Documentation summary (German or English)
 cargo run -p soveca-cli -- cra dossier --config examples/soveca.yaml --lang de --sbom ./sbom.cdx.json
