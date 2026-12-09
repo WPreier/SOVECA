@@ -4,6 +4,30 @@ All notable changes to **SOVECA — Open CRA & VEX Compliance Engine (OCVCE)** a
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] — 2026-12-09
+
+### Added
+- **Multi-Format Deterministic SBOM Exporters (`soveca-sbom`):**
+  - CycloneDX 1.7 JSON (`--format cdx-json`) with root `metadata.component` and SHA-256/SHA-512 component digests.
+  - CycloneDX 1.7 XML (`--format cdx-xml`, `http://cyclonedx.org/schema/bom/1.7`) with deterministic XML escaping and full dependency graph.
+  - SPDX 3.0.1 JSON-LD (`--format spdx-json`, `https://spdx.org/rdf/3.0.1/spdx-context.jsonld`) with `CreationInfo`, `software_Package`, `SpdxDocument`, `Hash` (`sha256` + `sha512`), `ExternalIdentifier` (`packageUrl`), and `Relationship` graph.
+- **Strict BSI TR-03183-2 & CISA 2026 Validator (`soveca-sbom`):**
+  - Auto-detects CycloneDX 1.7 JSON, CycloneDX 1.7 XML, and SPDX 3.0.1 JSON-LD.
+  - Enforces RFC 3339 timestamps, `serialNumber`/`spdxId` uniqueness, valid PURL syntax, 128-hex SHA-512 digests, tool/creator metadata, and strict prohibition of embedded vulnerabilities (`ExitCode::SbomQualityError` / exit code `2`).
+- **Polyglot Ecosystem Scanners (`soveca-sbom`):**
+  - **PHP:** `composer.lock` (runtime/dev, transitive `require` graph, `platform` / `platform-overrides` `ext-*` extensions), `vendor/composer/installed.json` (Composer v1/v2), `composer.json` (incl. `cweagans/composer-patches`), and `.phar` archives (real SHA-256/SHA-512 with 64 MiB size guard).
+  - **JavaScript / Node.js:** `package-lock.json` (v1/v2/v3 with SRI `sha512-` decoding), `pnpm-lock.yaml` (v6/v9), `yarn.lock` (Classic v1 & Berry YAML), `bun.lock` (JSONC), and `package.json` fallback (incl. `npm:` aliases).
+  - **Python:** `uv.lock`, `poetry.lock`, `pyproject.toml` (PEP 621, optional-dependencies, PEP 735 `dependency-groups`, Poetry), `requirements.txt` (PEP 508 markers, `--hash`, path-traversal-safe `-r` includes), and `*.dist-info/METADATA`.
+  - Unified `ProjectScanner` auto-detecting all supported ecosystems in one deterministic pass (`SOURCE_DATE_EPOCH` reproducible).
+- **Tier-1 CMS & E-Commerce Adapters (`soveca-sbom`):**
+  - **WordPress / WooCommerce:** `wp-includes/version.php` (`$wp_version`, `$tinymce_version`, `$required_php_extensions`), `wp-content/plugins`, `mu-plugins`, `themes/*/style.css`, known drop-ins, and WooCommerce `composer.json`.
+  - **Shopware 6:** Core platform detection (`composer.json` / `composer.lock` incl. `extra.branch-alias`), `custom/plugins`, `custom/static-plugins`, `custom/apps/*/manifest.xml`, and Storefront/Administration `package.json`.
+- **CLI & Repository Hygiene:**
+  - `soveca sbom generate --format cdx-json|cdx-xml|spdx-json` wired to `ProjectScanner`.
+  - `soveca sbom validate --bsi-strict` wired to auto-detecting multi-format validator.
+  - Expanded end-to-end CLI integration tests covering all 3 formats, polyglot WordPress/JS/Python trees, and `SOURCE_DATE_EPOCH` bit-for-bit determinism.
+  - Added `.gitattributes` enforcing LF line endings across platforms.
+
 ## [0.1.0] — 2026-12-09
 
 ### Added

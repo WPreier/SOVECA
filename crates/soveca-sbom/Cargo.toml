@@ -13,9 +13,12 @@ description = "Deterministic CycloneDX 1.7 / SPDX 3.0.1 SBOM engine, BSI TR-0318
 workspace = true
 
 [dependencies]
+chrono.workspace = true
+hex.workspace = true
 packageurl.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 soveca-core.workspace = true
 uuid.workspace = true
 

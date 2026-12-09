@@ -20,7 +20,7 @@ use soveca_cra::{
 };
 use soveca_regcorpus::baseline_corpus;
 use soveca_sbom::{
-    export_cyclonedx_1_7_json, validate_cyclonedx_strict_or_err, ComposerLockScanner,
+    export_cyclonedx_1_7_json, export_sbom, validate_sbom_strict_or_err, ProjectScanner, SbomFormat,
 };
 
 #[derive(Debug, Parser)]
@@ -73,12 +73,35 @@ enum TopCommand {
     Check(CheckArgs),
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliSbomFormat {
+    /// OWASP CycloneDX 1.7 JSON (BSI TR-03183-2 default)
+    CdxJson,
+    /// OWASP CycloneDX 1.7 XML
+    CdxXml,
+    /// ISO/IEC SPDX 3.0.1 JSON-LD
+    SpdxJson,
+}
+
+impl From<CliSbomFormat> for SbomFormat {
+    fn from(value: CliSbomFormat) -> Self {
+        match value {
+            CliSbomFormat::CdxJson => Self::CycloneDx17Json,
+            CliSbomFormat::CdxXml => Self::CycloneDx17Xml,
+            CliSbomFormat::SpdxJson => Self::Spdx301JsonLd,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum SbomCommand {
-    /// Generate a deterministic CycloneDX 1.7 JSON SBOM from a project directory or lockfile
+    /// Generate a deterministic CycloneDX 1.7 (JSON/XML) or SPDX 3.0.1 (JSON-LD) SBOM
     Generate {
-        /// Project root directory or lockfile path
+        /// Project root directory or lockfile/manifest path
         path: PathBuf,
+        /// Output SBOM format (`cdx-json`, `cdx-xml`, or `spdx-json`)
+        #[arg(long, value_enum, default_value = "cdx-json")]
+        format: CliSbomFormat,
         /// Write SBOM output to file instead of stdout
         #[arg(long)]
         out: Option<PathBuf>,
@@ -89,9 +112,9 @@ enum SbomCommand {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Validate an existing CycloneDX JSON SBOM against BSI TR-03183-2 & CISA 2026 rules
+    /// Validate an existing CycloneDX (JSON/XML) or SPDX 3.0.1 (JSON-LD) SBOM against BSI TR-03183-2 & CISA 2026 rules
     Validate {
-        /// Path to CycloneDX JSON SBOM file
+        /// Path to SBOM file
         sbom_file: PathBuf,
         /// Enforce strict BSI TR-03183-2 separation & SHA-512 requirements (exit code 2 on violation)
         #[arg(long)]
@@ -334,27 +357,22 @@ fn run(cli: Cli) -> SovecaResult<()> {
         TopCommand::Sbom { action } => match action {
             SbomCommand::Generate {
                 path,
+                format,
                 out,
                 include_dev,
                 config,
             } => {
                 let cfg = load_config(config.as_ref())?;
-                let scanner = ComposerLockScanner;
-                let now_utc = soveca_cra::compute_article14_deadlines(
-                    &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                )
-                .map(|_| {
-                    std::env::var("SOURCE_DATE_EPOCH")
-                        .ok()
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
-                        .unwrap_or_else(chrono::Utc::now)
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                })?;
+                let now_utc = std::env::var("SOURCE_DATE_EPOCH")
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+                    .unwrap_or_else(chrono::Utc::now)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
-                let bom = scanner.scan_with_timestamp(&path, &cfg, &now_utc)?;
-                let json_out = export_cyclonedx_1_7_json(&bom, include_dev)?;
-                write_or_print(out.as_ref(), &json_out)?;
+                let bom = ProjectScanner.scan_with_timestamp(&path, &cfg, &now_utc)?;
+                let rendered = export_sbom(&bom, format.into(), include_dev)?;
+                write_or_print(out.as_ref(), &rendered)?;
                 Ok(())
             }
             SbomCommand::Validate {
@@ -362,7 +380,7 @@ fn run(cli: Cli) -> SovecaResult<()> {
                 bsi_strict,
             } => {
                 let raw = std::fs::read_to_string(&sbom_file)?;
-                let report = validate_cyclonedx_strict_or_err(&raw, bsi_strict)?;
+                let report = validate_sbom_strict_or_err(&raw, bsi_strict)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 Ok(())
             }
@@ -556,10 +574,9 @@ fn run(cli: Cli) -> SovecaResult<()> {
             let cfg = load_config(args.config.as_ref())?;
             let now_utc =
                 chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-            let scanner = ComposerLockScanner;
-            let bom = scanner.scan_with_timestamp(&args.path, &cfg, &now_utc)?;
+            let bom = ProjectScanner.scan_with_timestamp(&args.path, &cfg, &now_utc)?;
             let sbom_json = export_cyclonedx_1_7_json(&bom, args.include_dev)?;
-            let report = validate_cyclonedx_strict_or_err(&sbom_json, true)?;
+            let report = validate_sbom_strict_or_err(&sbom_json, true)?;
 
             std::fs::create_dir_all(&args.out)?;
             let sbom_path = args.out.join("sbom.cdx.json");

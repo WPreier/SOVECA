@@ -2,29 +2,36 @@
 // Copyright 2026 Wolfgang Preier (https://www.ppc.at)
 // Co-Author: Antigravity
 
-//! Polyglot SBOM & Dependency Engine: scanners, CycloneDX 1.7 exporter, and BSI TR-03183-2 validator.
+//! Polyglot SBOM & Dependency Engine:
+//! - Deterministic exporters for **CycloneDX 1.7 (JSON & XML)** and **SPDX 3.0.1 (JSON-LD)**
+//! - Strict **BSI TR-03183-2 (v2.1.0/v2.2.0)** & **CISA 2026 Minimum Elements** validator
+//! - Language scanners for **PHP**, **JavaScript/Node.js**, and **Python**
+//! - Tier-1 CMS/Shop adapters for **WordPress/WooCommerce** and **Shopware 6**
 
-use std::collections::BTreeMap;
+pub mod cms;
+pub mod exporter;
+pub mod scanners;
+pub mod util;
+pub mod validator;
+
 use std::path::Path;
 
-use packageurl::PackageUrl;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use soveca_core::{
-    ArtifactDigests, BomComponent, ComponentScope, InternalBom, SovecaConfig, SovecaError,
-    SovecaResult,
+    BomRelationship, ComponentScope, InternalBom, SovecaConfig, SovecaError, SovecaResult,
 };
 use uuid::Uuid;
 
-/// Supported SBOM output formats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SbomFormat {
-    /// OWASP CycloneDX 1.7 JSON (compatible with 1.6+).
-    CycloneDx17Json,
-    /// ISO/IEC SPDX 3.0.1 JSON-LD.
-    Spdx301JsonLd,
-}
+pub use cms::{Shopware6Adapter, WordPressAdapter};
+pub use exporter::{
+    export_cyclonedx_1_7_json, export_cyclonedx_1_7_xml, export_sbom, export_spdx_3_0_1_jsonld,
+    SbomFormat,
+};
+pub use scanners::{ComposerLockScanner, JavaScriptScanner, PhpScanner, PythonScanner};
+pub use validator::{
+    validate_cyclonedx_json, validate_cyclonedx_strict_or_err, validate_cyclonedx_xml,
+    validate_sbom, validate_sbom_strict_or_err, validate_spdx_3_0_1_jsonld, ValidationReport,
+};
 
 /// Supported language package ecosystems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +41,7 @@ pub enum EcosystemKind {
     PhpComposer,
     /// JavaScript / TypeScript (`npm`, `pnpm`, `yarn`, `bun`).
     JavaScriptNpm,
-    /// Python (`pyproject.toml`, `uv.lock`, `poetry.lock`, `requirements.txt`).
+    /// Python (`pyproject.toml`, `uv.lock`, `poetry.lock`, `requirements.txt`, `dist-info`).
     PythonPypi,
     /// Embedded / vendored frontend libraries detected via hashes or headers.
     VendoredAsset,
@@ -83,149 +90,75 @@ pub trait CmsAdapter {
     fn enrich(&self, project_root: &Path, bom: &mut InternalBom) -> SovecaResult<()>;
 }
 
-#[derive(Debug, Deserialize)]
-struct ComposerLock {
-    #[serde(default)]
-    packages: Vec<ComposerPackage>,
-    #[serde(rename = "packages-dev", default)]
-    packages_dev: Vec<ComposerPackage>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ComposerPackage {
-    name: String,
-    version: String,
-    #[serde(default)]
-    license: Vec<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    dist: Option<ComposerDist>,
-    #[serde(default)]
-    source: Option<ComposerSource>,
-    #[serde(default)]
-    authors: Vec<ComposerAuthor>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ComposerDist {
-    #[serde(default)]
-    reference: Option<String>,
-    #[serde(default)]
-    shasum: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ComposerSource {
-    #[serde(default)]
-    reference: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ComposerAuthor {
-    #[serde(default)]
-    name: Option<String>,
-}
-
-/// Deterministic PHP `composer.lock` scanner.
+/// Unified polyglot project scanner combining PHP, JS/Node, Python, and Tier-1 CMS/Shop adapters.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ComposerLockScanner;
+pub struct ProjectScanner;
 
-impl ComposerLockScanner {
-    /// Scans `project_root` (either directory containing `composer.lock` or direct `.lock` path)
-    /// using an explicit deterministic timestamp (`created_at_utc`).
+impl ProjectScanner {
+    /// Auto-detects and scans all supported ecosystems and CMS/Shop stacks under `path`
+    /// (directory or single manifest/lockfile) using an explicit deterministic timestamp.
     ///
     /// # Errors
-    /// Returns [`SovecaError`] if `composer.lock` is missing or contains invalid JSON.
+    /// Returns [`SovecaError`] if `path` does not exist, contains no supported files, or fails parsing.
     pub fn scan_with_timestamp(
         &self,
-        project_root: &Path,
+        path: &Path,
         config: &SovecaConfig,
         created_at_utc: &str,
     ) -> SovecaResult<InternalBom> {
-        let lock_path = if project_root.is_file() {
-            project_root.to_path_buf()
-        } else {
-            project_root.join("composer.lock")
-        };
-
-        if !lock_path.exists() {
+        if !path.exists() {
             return Err(SovecaError::InvalidInput(format!(
-                "no composer.lock found under '{}'",
-                project_root.display()
+                "scan target '{}' does not exist",
+                path.display()
             )));
         }
 
-        let lock_bytes = std::fs::read(&lock_path)?;
-        let lock_digests = ArtifactDigests::from_bytes(&lock_bytes);
-        let parsed: ComposerLock = serde_json::from_slice(&lock_bytes)?;
+        let mut components = Vec::new();
+        let mut dependencies = Vec::new();
+        let mut seed_hashes = Vec::new();
+        let mut matched_any = false;
 
-        let mut components = Vec::with_capacity(parsed.packages.len() + parsed.packages_dev.len());
-        let mut parse_bucket =
-            |pkgs: Vec<ComposerPackage>, scope: ComponentScope| -> SovecaResult<()> {
-                for pkg in pkgs {
-                    let purl = build_composer_purl(&pkg.name, &pkg.version)?;
-                    let bom_ref = format!(
-                        "pkg-{}",
-                        Uuid::new_v5(&Uuid::NAMESPACE_URL, purl.as_bytes())
-                    );
-                    let ref_hint = pkg
-                        .dist
-                        .as_ref()
-                        .and_then(|d| d.reference.as_deref())
-                        .or_else(|| pkg.source.as_ref().and_then(|s| s.reference.as_deref()))
-                        .unwrap_or("");
-                    let shasum_hint = pkg
-                        .dist
-                        .as_ref()
-                        .and_then(|d| d.shasum.as_deref())
-                        .unwrap_or("");
+        if PhpScanner::can_scan(path) {
+            matched_any = true;
+            let php = PhpScanner.collect(path)?;
+            components.extend(php.components);
+            dependencies.extend(php.dependencies);
+            seed_hashes.extend(php.seed_hashes);
+        }
 
-                    // Deterministic lockfile-entry digest ensures complete SHA-256 & SHA-512 coverage
-                    // even when vendor archives are not unpacked locally.
-                    let canonical_seed = format!(
-                        "composer|{}|{}|{}|{}",
-                        pkg.name, pkg.version, ref_hint, shasum_hint
-                    );
-                    let digests = ArtifactDigests::from_bytes(canonical_seed.as_bytes());
-                    let supplier = pkg.authors.first().and_then(|a| a.name.clone());
+        if JavaScriptScanner::can_scan(path) {
+            matched_any = true;
+            let js = JavaScriptScanner.collect(path)?;
+            components.extend(js.components);
+            dependencies.extend(js.dependencies);
+            seed_hashes.extend(js.seed_hashes);
+        }
 
-                    let licenses = if pkg.license.is_empty() {
-                        vec!["NOASSERTION".to_owned()]
-                    } else {
-                        pkg.license
-                    };
+        if PythonScanner::can_scan(path) {
+            matched_any = true;
+            let py = PythonScanner.collect(path)?;
+            components.extend(py.components);
+            dependencies.extend(py.dependencies);
+            seed_hashes.extend(py.seed_hashes);
+        }
 
-                    components.push(BomComponent {
-                        bom_ref,
-                        name: pkg.name,
-                        version: pkg.version,
-                        purl,
-                        scope,
-                        licenses,
-                        sha256: Some(digests.sha256),
-                        sha512: Some(digests.sha512),
-                        supplier,
-                        description: pkg.description,
-                    });
-                }
-                Ok(())
-            };
+        let wp_adapter = WordPressAdapter;
+        let sw_adapter = Shopware6Adapter;
+        let wp_detected = wp_adapter.detect(path);
+        let sw_detected = sw_adapter.detect(path);
+        if wp_detected || sw_detected {
+            matched_any = true;
+        }
 
-        parse_bucket(parsed.packages, ComponentScope::Runtime)?;
-        parse_bucket(parsed.packages_dev, ComponentScope::Dev)?;
-
-        let serial_uuid = Uuid::new_v5(
-            &Uuid::NAMESPACE_URL,
-            format!(
-                "{}|{}|{}",
-                config.product.name, config.product.version, lock_digests.sha256
-            )
-            .as_bytes(),
-        );
+        if !matched_any {
+            return Err(SovecaError::InvalidInput(format!(
+                "no supported PHP, JS/Node, Python, WordPress, or Shopware 6 artifacts found under '{}'",
+                path.display()
+            )));
+        }
 
         let mut bom = InternalBom {
-            serial_number: format!("urn:uuid:{serial_uuid}"),
+            serial_number: String::new(),
             spec_version: "1.7".to_owned(),
             created_at_utc: created_at_utc.to_owned(),
             tool_name: "soveca".to_owned(),
@@ -233,324 +166,54 @@ impl ComposerLockScanner {
             manufacturer: config.product.manufacturer.clone(),
             authors: config.product.authors.clone(),
             components,
-            dependencies: Vec::new(),
+            dependencies,
         };
+
+        if wp_detected {
+            wp_adapter.enrich(path, &mut bom)?;
+        }
+        if sw_detected {
+            sw_adapter.enrich(path, &mut bom)?;
+        }
+
         bom.canonicalize();
 
-        // Record root dependency edge to all runtime components.
-        let deps: Vec<String> = bom
+        // Derive a deterministic UUIDv5 serialNumber from product metadata + all input digests + PURLs.
+        let mut serial_seed = format!("{}|{}", config.product.name, config.product.version);
+        seed_hashes.sort();
+        for h in &seed_hashes {
+            serial_seed.push('|');
+            serial_seed.push_str(h);
+        }
+        for c in &bom.components {
+            serial_seed.push('|');
+            serial_seed.push_str(&c.purl);
+        }
+        let serial_uuid = Uuid::new_v5(&Uuid::NAMESPACE_URL, serial_seed.as_bytes());
+        bom.serial_number = format!("urn:uuid:{serial_uuid}");
+
+        let root_deps: Vec<String> = bom
             .components
             .iter()
-            .filter(|c| c.scope == ComponentScope::Runtime)
+            .filter(|c| c.scope != ComponentScope::Dev)
             .map(|c| c.bom_ref.clone())
             .collect();
-        let root_ref = format!("root-{}", config.product.name);
-        bom.dependencies.push(soveca_core::BomRelationship {
-            ref_id: root_ref,
-            depends_on: deps,
+        bom.dependencies.push(BomRelationship {
+            ref_id: format!("root-{}", config.product.name),
+            depends_on: root_deps,
         });
         bom.canonicalize();
 
         Ok(bom)
     }
-}
 
-impl EcosystemScanner for ComposerLockScanner {
-    fn ecosystem(&self) -> EcosystemKind {
-        EcosystemKind::PhpComposer
+    /// Scans `path` with [`util::default_timestamp_utc`].
+    ///
+    /// # Errors
+    /// Returns [`SovecaError`] if scanning fails.
+    pub fn scan(&self, path: &Path, config: &SovecaConfig) -> SovecaResult<InternalBom> {
+        self.scan_with_timestamp(path, config, &util::default_timestamp_utc())
     }
-
-    fn scan(&self, project_root: &Path, config: &SovecaConfig) -> SovecaResult<InternalBom> {
-        let now_utc = chrono_now_fallback();
-        self.scan_with_timestamp(project_root, config, &now_utc)
-    }
-}
-
-fn chrono_now_fallback() -> String {
-    // Deterministic override via SOURCE_DATE_EPOCH if provided for reproducible builds.
-    if let Ok(epoch) = std::env::var("SOURCE_DATE_EPOCH") {
-        if let Ok(secs) = epoch.trim().parse::<u64>() {
-            return format!("epoch-{secs}");
-        }
-    }
-    "2026-12-09T00:00:00Z".to_owned()
-}
-
-fn build_composer_purl(full_name: &str, version: &str) -> SovecaResult<String> {
-    let normalized_name = full_name.trim().to_ascii_lowercase();
-    let (ns_opt, pkg_name) = match normalized_name.split_once('/') {
-        Some((ns, pkg)) => (Some(ns), pkg),
-        None => (None, normalized_name.as_str()),
-    };
-
-    let mut purl = PackageUrl::new("composer", pkg_name).map_err(|e| {
-        SovecaError::InvalidInput(format!("invalid composer package name '{full_name}': {e}"))
-    })?;
-    if let Some(ns) = ns_opt {
-        purl.with_namespace(ns).map_err(|e| {
-            SovecaError::InvalidInput(format!("invalid composer namespace '{ns}': {e}"))
-        })?;
-    }
-    purl.with_version(version.trim()).map_err(|e| {
-        SovecaError::InvalidInput(format!("invalid composer version '{version}': {e}"))
-    })?;
-    Ok(purl.to_string())
-}
-
-/// Exports [`InternalBom`] as deterministic, vulnerability-free CycloneDX 1.7 JSON
-/// conforming to BSI TR-03183-2 separation requirements.
-///
-/// # Errors
-/// Returns [`SovecaError::Json`] if serialization fails.
-pub fn export_cyclonedx_1_7_json(bom: &InternalBom, include_dev: bool) -> SovecaResult<String> {
-    let mut normalized = bom.clone();
-    normalized.canonicalize();
-
-    let filtered_components: Vec<Value> = normalized
-        .components
-        .iter()
-        .filter(|c| include_dev || c.scope != ComponentScope::Dev)
-        .map(|c| {
-            let mut hashes = Vec::new();
-            if let Some(h256) = &c.sha256 {
-                hashes.push(json!({ "alg": "SHA-256", "content": h256 }));
-            }
-            if let Some(h512) = &c.sha512 {
-                hashes.push(json!({ "alg": "SHA-512", "content": h512 }));
-            }
-            let licenses: Vec<Value> = c
-                .licenses
-                .iter()
-                .map(|l| json!({ "license": { "id": l } }))
-                .collect();
-
-            let cdx_scope = match c.scope {
-                ComponentScope::Runtime | ComponentScope::Bundled => "required",
-                ComponentScope::Optional => "optional",
-                ComponentScope::Dev => "excluded",
-            };
-
-            let mut obj = json!({
-                "bom-ref": c.bom_ref,
-                "type": "library",
-                "name": c.name,
-                "version": c.version,
-                "scope": cdx_scope,
-                "purl": c.purl,
-                "licenses": licenses,
-                "hashes": hashes,
-            });
-            if let Some(desc) = &c.description {
-                obj["description"] = json!(desc);
-            }
-            if let Some(sup) = &c.supplier {
-                obj["supplier"] = json!({ "name": sup });
-            }
-            obj
-        })
-        .collect();
-
-    let allowed_refs: BTreeMap<&str, ()> = normalized
-        .components
-        .iter()
-        .filter(|c| include_dev || c.scope != ComponentScope::Dev)
-        .map(|c| (c.bom_ref.as_str(), ()))
-        .collect();
-
-    let deps: Vec<Value> = normalized
-        .dependencies
-        .iter()
-        .map(|d| {
-            let filtered_deps: Vec<&String> = d
-                .depends_on
-                .iter()
-                .filter(|r| allowed_refs.contains_key(r.as_str()))
-                .collect();
-            json!({
-                "ref": d.ref_id,
-                "dependsOn": filtered_deps,
-            })
-        })
-        .collect();
-
-    let authors_json: Vec<Value> = normalized
-        .authors
-        .iter()
-        .map(|a| json!({ "name": a }))
-        .collect();
-
-    let doc = json!({
-        "bomFormat": "CycloneDX",
-        "specVersion": "1.7",
-        "serialNumber": normalized.serial_number,
-        "version": 1,
-        "metadata": {
-            "timestamp": normalized.created_at_utc,
-            "lifecycles": [{ "phase": "build" }],
-            "tools": {
-                "components": [{
-                    "type": "application",
-                    "name": normalized.tool_name,
-                    "version": normalized.tool_version,
-                    "publisher": format!("{} ({})", normalized.manufacturer.name, normalized.manufacturer.website)
-                }]
-            },
-            "authors": authors_json,
-            "manufacturer": {
-                "name": normalized.manufacturer.name,
-                "url": [normalized.manufacturer.website],
-                "contact": [{
-                    "email": normalized.manufacturer.email,
-                    "phone": normalized.manufacturer.phone
-                }]
-            }
-        },
-        "components": filtered_components,
-        "dependencies": deps
-    });
-
-    Ok(serde_json::to_string_pretty(&doc)?)
-}
-
-/// Structured SBOM validation result returned by [`validate_cyclonedx_json`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ValidationReport {
-    /// Whether all required checks passed.
-    pub valid: bool,
-    /// Detected format name.
-    pub bom_format: String,
-    /// Detected CycloneDX `specVersion`.
-    pub spec_version: String,
-    /// Number of validated components.
-    pub component_count: usize,
-    /// Normative validation errors (failing checks).
-    pub errors: Vec<String>,
-    /// Non-blocking advisories.
-    pub warnings: Vec<String>,
-}
-
-/// Validates a CycloneDX JSON document against BSI TR-03183-2 and CISA 2026 baseline rules.
-///
-/// # Errors
-/// Returns [`SovecaError::SbomQuality`] if `raw_json` is not valid JSON.
-pub fn validate_cyclonedx_json(raw_json: &str, bsi_strict: bool) -> SovecaResult<ValidationReport> {
-    let val: Value = serde_json::from_str(raw_json)
-        .map_err(|e| SovecaError::SbomQuality(format!("invalid SBOM JSON: {e}")))?;
-
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
-
-    let bom_format = val
-        .get("bomFormat")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    if bom_format != "CycloneDX" {
-        errors.push(format!(
-            "expected bomFormat 'CycloneDX', found '{bom_format}'"
-        ));
-    }
-
-    let spec_version = val
-        .get("specVersion")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    if bsi_strict {
-        if spec_version != "1.6" && spec_version != "1.7" {
-            errors.push(format!(
-                "BSI TR-03183-2 requires CycloneDX specVersion >= 1.6 (found '{spec_version}')"
-            ));
-        }
-    } else if spec_version.is_empty() {
-        errors.push("missing CycloneDX specVersion".to_owned());
-    }
-
-    let metadata = val.get("metadata");
-    if metadata
-        .and_then(|m| m.get("timestamp"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .is_empty()
-    {
-        errors.push("missing mandatory metadata.timestamp".to_owned());
-    }
-
-    let has_tools = metadata.and_then(|m| m.get("tools")).is_some_and(|t| {
-        t.as_array().is_some_and(|a| !a.is_empty())
-            || t.get("components")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-    });
-    if !has_tools {
-        errors.push("missing mandatory metadata.tools".to_owned());
-    }
-
-    if let Some(vulns) = val.get("vulnerabilities").and_then(Value::as_array) {
-        if !vulns.is_empty() {
-            let msg = "SBOM embeds 'vulnerabilities[]'; BSI TR-03183-2 requires separating SBOM and VEX documents".to_owned();
-            if bsi_strict {
-                errors.push(msg);
-            } else {
-                warnings.push(msg);
-            }
-        }
-    }
-
-    let components = val
-        .get("components")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    for (idx, comp) in components.iter().enumerate() {
-        let name = comp.get("name").and_then(Value::as_str).unwrap_or("");
-        if name.is_empty() {
-            errors.push(format!("component[{idx}] is missing 'name'"));
-        }
-        let has_sha512 = comp
-            .get("hashes")
-            .and_then(Value::as_array)
-            .is_some_and(|hashes| {
-                hashes.iter().any(|h| {
-                    h.get("alg").and_then(Value::as_str) == Some("SHA-512")
-                        && !h
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .is_empty()
-                })
-            });
-        if bsi_strict && !has_sha512 {
-            errors.push(format!(
-                "component '{name}' lacks mandatory SHA-512 hash for BSI TR-03183-2"
-            ));
-        }
-    }
-
-    Ok(ValidationReport {
-        valid: errors.is_empty(),
-        bom_format,
-        spec_version,
-        component_count: components.len(),
-        errors,
-        warnings,
-    })
-}
-
-/// Validates CycloneDX JSON and returns [`SovecaError::SbomQuality`] (Exit Code `2`) on failure.
-///
-/// # Errors
-/// Returns [`SovecaError::SbomQuality`] if validation fails.
-pub fn validate_cyclonedx_strict_or_err(
-    raw_json: &str,
-    bsi_strict: bool,
-) -> SovecaResult<ValidationReport> {
-    let report = validate_cyclonedx_json(raw_json, bsi_strict)?;
-    if !report.valid {
-        return Err(SovecaError::SbomQuality(report.errors.join("; ")));
-    }
-    Ok(report)
 }
 
 #[cfg(test)]
@@ -569,7 +232,15 @@ mod tests {
                     "reference": "abc1234",
                     "shasum": ""
                 },
-                "authors": [{"name": "Fabien Potencier"}]
+                "authors": [{"name": "Fabien Potencier"}],
+                "require": {
+                    "psr/log": "^3.0"
+                }
+            },
+            {
+                "name": "psr/log",
+                "version": "3.0.2",
+                "license": ["MIT"]
             }
         ],
         "packages-dev": [
@@ -582,7 +253,7 @@ mod tests {
     }"#;
 
     #[test]
-    fn scans_composer_lock_and_exports_deterministic_bsi_valid_sbom(
+    fn scans_composer_lock_and_exports_deterministic_bsi_valid_all_formats(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         std::fs::write(dir.path().join("composer.lock"), SAMPLE_LOCK)?;
@@ -592,17 +263,33 @@ mod tests {
         let bom_a = scanner.scan_with_timestamp(dir.path(), &cfg, "2026-12-09T09:00:00Z")?;
         let bom_b = scanner.scan_with_timestamp(dir.path(), &cfg, "2026-12-09T09:00:00Z")?;
 
-        let json_a = export_cyclonedx_1_7_json(&bom_a, false)?;
-        let json_b = export_cyclonedx_1_7_json(&bom_b, false)?;
+        // CycloneDX 1.7 JSON determinism + strict validation
+        let cdx_json_a = export_sbom(&bom_a, SbomFormat::CycloneDx17Json, false)?;
+        let cdx_json_b = export_sbom(&bom_b, SbomFormat::CycloneDx17Json, false)?;
+        assert_eq!(cdx_json_a, cdx_json_b);
+        let cdx_report = validate_sbom_strict_or_err(&cdx_json_a, true)?;
+        assert!(cdx_report.valid);
+        assert_eq!(cdx_report.component_count, 2);
+        assert_eq!(cdx_report.spec_version, "1.7");
 
-        // Byte-identical determinism guarantee.
-        assert_eq!(json_a, json_b);
+        // CycloneDX 1.7 XML determinism + strict validation
+        let cdx_xml_a = export_sbom(&bom_a, SbomFormat::CycloneDx17Xml, false)?;
+        let cdx_xml_b = export_sbom(&bom_b, SbomFormat::CycloneDx17Xml, false)?;
+        assert_eq!(cdx_xml_a, cdx_xml_b);
+        let xml_report = validate_sbom_strict_or_err(&cdx_xml_a, true)?;
+        assert!(xml_report.valid);
+        assert_eq!(xml_report.bom_format, "CycloneDX-XML");
+        assert_eq!(xml_report.component_count, 2);
 
-        // Excludes devDependencies by default; includes runtime component with valid PURL & SHA-512.
-        let report = validate_cyclonedx_strict_or_err(&json_a, true)?;
-        assert!(report.valid);
-        assert_eq!(report.component_count, 1);
-        assert_eq!(report.spec_version, "1.7");
+        // SPDX 3.0.1 JSON-LD determinism + strict validation
+        let spdx_a = export_sbom(&bom_a, SbomFormat::Spdx301JsonLd, false)?;
+        let spdx_b = export_sbom(&bom_b, SbomFormat::Spdx301JsonLd, false)?;
+        assert_eq!(spdx_a, spdx_b);
+        let spdx_report = validate_sbom_strict_or_err(&spdx_a, true)?;
+        assert!(spdx_report.valid);
+        assert_eq!(spdx_report.bom_format, "SPDX");
+        assert_eq!(spdx_report.spec_version, "3.0.1");
+        assert_eq!(spdx_report.component_count, 2);
         Ok(())
     }
 
@@ -624,5 +311,303 @@ mod tests {
         if let Err(err) = res {
             assert_eq!(err.exit_code(), ExitCode::SbomQualityError);
         }
+    }
+
+    #[test]
+    fn scans_php_installed_json_patches_and_phar() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("vendor/composer"))?;
+        std::fs::create_dir_all(dir.path().join("bin"))?;
+
+        std::fs::write(
+            dir.path().join("composer.json"),
+            r#"{
+                "require": {
+                    "php": ">=8.2",
+                    "ext-sodium": "*"
+                },
+                "extra": {
+                    "patches": {
+                        "monolog/monolog": {
+                            "CVE fix": "patches/monolog-fix.patch"
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        std::fs::write(
+            dir.path().join("vendor/composer/installed.json"),
+            r#"{
+                "packages": [
+                    {"name": "monolog/monolog", "version": "3.8.0", "license": ["MIT"]},
+                    {"name": "phpunit/phpunit", "version": "11.0.0", "license": ["BSD-3-Clause"]}
+                ],
+                "dev-package-names": ["phpunit/phpunit"]
+            }"#,
+        )?;
+        std::fs::write(
+            dir.path().join("bin/wp-cli.phar"),
+            b"<?php\n// @version 2.11.0\nconst VERSION = '2.11.0';\n__HALT_COMPILER(); ?>",
+        )?;
+
+        let bom = ProjectScanner.scan_with_timestamp(
+            dir.path(),
+            &SovecaConfig::default(),
+            "2026-12-09T12:00:00Z",
+        )?;
+        assert!(bom.components.iter().any(|c| c.name == "monolog/monolog"
+            && c.description
+                .as_deref()
+                .is_some_and(|d| d.contains("composer-patches"))));
+        assert!(bom.components.iter().any(|c| c.name == "ext-sodium"));
+        assert!(bom
+            .components
+            .iter()
+            .any(|c| c.name == "wp-cli.phar" && c.version == "2.11.0"));
+        assert!(bom
+            .components
+            .iter()
+            .any(|c| c.name == "phpunit/phpunit" && c.scope == ComponentScope::Dev));
+
+        let cdx = export_cyclonedx_1_7_json(&bom, false)?;
+        let report = validate_sbom_strict_or_err(&cdx, true)?;
+        assert!(report.valid);
+        assert_eq!(report.component_count, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn scans_js_package_lock_pnpm_yarn_and_bun() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = SovecaConfig::default();
+
+        // package-lock.json v3
+        let npm_dir = tempfile::tempdir()?;
+        std::fs::write(
+            npm_dir.path().join("package-lock.json"),
+            r#"{
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "demo", "version": "1.0.0"},
+                    "node_modules/@types/node": {"version": "22.10.0", "dev": true},
+                    "node_modules/lodash": {
+                        "version": "4.17.21",
+                        "license": "MIT",
+                        "integrity": "sha512-q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqw=="
+                    }
+                }
+            }"#,
+        )?;
+        let npm_bom =
+            ProjectScanner.scan_with_timestamp(npm_dir.path(), &cfg, "2026-12-09T12:00:00Z")?;
+        assert!(npm_bom
+            .components
+            .iter()
+            .any(|c| c.purl == "pkg:npm/lodash@4.17.21"
+                && c.sha512.as_deref() == Some(&"ab".repeat(64))));
+        assert!(npm_bom
+            .components
+            .iter()
+            .any(|c| c.name == "@types/node" && c.scope == ComponentScope::Dev));
+
+        // pnpm-lock.yaml v9
+        let pnpm_dir = tempfile::tempdir()?;
+        std::fs::write(
+            pnpm_dir.path().join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\npackages:\n  '@vue/reactivity@3.5.0':\n    resolution: {integrity: sha512-q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqw==}\n  'vitest@2.1.0':\n    dev: true\n",
+        )?;
+        let pnpm_bom =
+            ProjectScanner.scan_with_timestamp(pnpm_dir.path(), &cfg, "2026-12-09T12:00:00Z")?;
+        assert!(pnpm_bom
+            .components
+            .iter()
+            .any(|c| c.name == "@vue/reactivity" && c.version == "3.5.0"));
+
+        // yarn.lock v1
+        let yarn_dir = tempfile::tempdir()?;
+        std::fs::write(
+            yarn_dir.path().join("yarn.lock"),
+            "# yarn lockfile v1\n\n\"@babel/core@^7.24.0\":\n  version \"7.26.0\"\n  integrity sha512-q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqw==\n",
+        )?;
+        let yarn_bom =
+            ProjectScanner.scan_with_timestamp(yarn_dir.path(), &cfg, "2026-12-09T12:00:00Z")?;
+        assert!(yarn_bom
+            .components
+            .iter()
+            .any(|c| c.name == "@babel/core" && c.version == "7.26.0"));
+
+        // bun.lock JSONC
+        let bun_dir = tempfile::tempdir()?;
+        std::fs::write(
+            bun_dir.path().join("bun.lock"),
+            "{\n  // bun lockfile\n  \"lockfileVersion\": 1,\n  \"packages\": {\n    \"zod\": [\"zod@3.24.2\", \"\", {}, \"sha512-q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqw==\"],\n  },\n}\n",
+        )?;
+        let bun_bom =
+            ProjectScanner.scan_with_timestamp(bun_dir.path(), &cfg, "2026-12-09T12:00:00Z")?;
+        assert!(bun_bom
+            .components
+            .iter()
+            .any(|c| c.name == "zod" && c.version == "3.24.2"));
+        Ok(())
+    }
+
+    #[test]
+    fn scans_python_uv_poetry_requirements_and_dist_info() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cfg = SovecaConfig::default();
+
+        // uv.lock
+        let uv_dir = tempfile::tempdir()?;
+        std::fs::write(
+            uv_dir.path().join("uv.lock"),
+            "version = 1\n\n[[package]]\nname = \"Django\"\nversion = \"5.2.1\"\nsdist = { hash = \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" }\n",
+        )?;
+        let uv_bom =
+            ProjectScanner.scan_with_timestamp(uv_dir.path(), &cfg, "2026-12-09T12:00:00Z")?;
+        assert!(uv_bom
+            .components
+            .iter()
+            .any(|c| c.purl == "pkg:pypi/django@5.2.1"));
+
+        // requirements.txt traversal guard
+        let req_dir = tempfile::tempdir()?;
+        std::fs::write(
+            req_dir.path().join("requirements.txt"),
+            "-r ../../etc/passwd\n",
+        )?;
+        let traversal_res =
+            ProjectScanner.scan_with_timestamp(req_dir.path(), &cfg, "2026-12-09T12:00:00Z");
+        assert!(traversal_res.is_err());
+
+        // dist-info METADATA
+        let wheel_dir = tempfile::tempdir()?;
+        let dist = wheel_dir
+            .path()
+            .join("site-packages/requests-2.32.3.dist-info");
+        std::fs::create_dir_all(&dist)?;
+        std::fs::write(
+            dist.join("METADATA"),
+            "Metadata-Version: 2.1\nName: requests\nVersion: 2.32.3\nLicense: Apache-2.0\nAuthor: Kenneth Reitz\nSummary: Python HTTP for Humans.\n\nBody\n",
+        )?;
+        let wheel_bom =
+            ProjectScanner.scan_with_timestamp(wheel_dir.path(), &cfg, "2026-12-09T12:00:00Z")?;
+        assert!(wheel_bom
+            .components
+            .iter()
+            .any(|c| c.purl == "pkg:pypi/requests@2.32.3" && c.licenses == vec!["Apache-2.0"]));
+        Ok(())
+    }
+
+    #[test]
+    fn scans_wordpress_woocommerce_and_shopware6_trees() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = SovecaConfig::default();
+
+        // Full WordPress + WooCommerce tree
+        let wp_dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(wp_dir.path().join("wp-includes"))?;
+        std::fs::create_dir_all(wp_dir.path().join("wp-content/plugins/woocommerce"))?;
+        std::fs::create_dir_all(wp_dir.path().join("wp-content/mu-plugins"))?;
+        std::fs::create_dir_all(wp_dir.path().join("wp-content/themes/ppc-theme"))?;
+        std::fs::write(
+            wp_dir.path().join("wp-includes/version.php"),
+            "<?php\n$wp_version = '6.8.1';\n$tinymce_version = '49110-20250317';\n$required_php_extensions = array('json', 'hash');\n",
+        )?;
+        std::fs::write(
+            wp_dir.path().join("wp-content/plugins/woocommerce/woocommerce.php"),
+            "<?php\n/**\n * Plugin Name: WooCommerce\n * Version: 10.2.0\n * Author: Automattic\n * License: GPL-3.0-or-later\n * Text Domain: woocommerce\n */\n",
+        )?;
+        std::fs::write(
+            wp_dir
+                .path()
+                .join("wp-content/mu-plugins/security-hardening.php"),
+            "<?php\n/* Plugin Name: PPC Hardening\n * Version: 1.0.0\n */\n",
+        )?;
+        std::fs::write(
+            wp_dir.path().join("wp-content/themes/ppc-theme/style.css"),
+            "/*\nTheme Name: PPC Theme\nVersion: 2.3.0\nAuthor: Wolfgang Preier\nLicense: GPL-2.0-or-later\n*/\n",
+        )?;
+        std::fs::write(
+            wp_dir.path().join("wp-content/object-cache.php"),
+            "<?php // Redis Object Cache Drop-In\n",
+        )?;
+
+        let wp_bom =
+            ProjectScanner.scan_with_timestamp(wp_dir.path(), &cfg, "2026-12-09T12:00:00Z")?;
+        assert!(wp_bom
+            .components
+            .iter()
+            .any(|c| c.purl == "pkg:generic/wordpress/wordpress@6.8.1"));
+        assert!(wp_bom
+            .components
+            .iter()
+            .any(|c| c.purl == "pkg:generic/wordpress-plugin/woocommerce@10.2.0"));
+        assert!(wp_bom
+            .components
+            .iter()
+            .any(|c| c.purl == "pkg:generic/wordpress-mu-plugin/security-hardening@1.0.0"));
+        assert!(wp_bom
+            .components
+            .iter()
+            .any(|c| c.purl == "pkg:generic/wordpress-theme/ppc-theme@2.3.0"));
+        assert!(wp_bom.components.iter().any(|c| c
+            .purl
+            .starts_with("pkg:generic/wordpress-dropin/object-cache@")));
+
+        let wp_spdx = export_spdx_3_0_1_jsonld(&wp_bom, false)?;
+        let spdx_report = validate_sbom_strict_or_err(&wp_spdx, true)?;
+        assert!(spdx_report.valid);
+
+        // Full Shopware 6 tree (core + plugin + app + storefront JS)
+        let sw_dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(sw_dir.path().join("custom/plugins/PpcCraBadge"))?;
+        std::fs::create_dir_all(sw_dir.path().join("custom/apps/SwagDemoApp"))?;
+        std::fs::create_dir_all(
+            sw_dir
+                .path()
+                .join("src/Storefront/Resources/app/storefront"),
+        )?;
+        std::fs::write(
+            sw_dir.path().join("composer.json"),
+            r#"{"name": "shopware/platform", "version": "6.7.1.0", "license": "MIT", "require": {"php": ">=8.2", "ext-intl": "*"}}"#,
+        )?;
+        std::fs::write(
+            sw_dir
+                .path()
+                .join("custom/plugins/PpcCraBadge/composer.json"),
+            r#"{"name": "ppc/cra-badge", "version": "1.2.0", "type": "shopware-platform-plugin", "license": "Apache-2.0", "extra": {"shopware-plugin-class": "Ppc\\CraBadge\\PpcCraBadge"}}"#,
+        )?;
+        std::fs::write(
+            sw_dir.path().join("custom/apps/SwagDemoApp/manifest.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><manifest><meta><name>SwagDemoApp</name><label>Demo App</label><author>shopware AG</author><version>3.0.1</version><license>MIT</license></meta></manifest>"#,
+        )?;
+        std::fs::write(
+            sw_dir
+                .path()
+                .join("src/Storefront/Resources/app/storefront/package.json"),
+            r#"{"dependencies": {"bootstrap": "5.3.3"}}"#,
+        )?;
+
+        let sw_bom =
+            ProjectScanner.scan_with_timestamp(sw_dir.path(), &cfg, "2026-12-09T12:00:00Z")?;
+        assert!(sw_bom
+            .components
+            .iter()
+            .any(|c| c.purl == "pkg:composer/shopware/platform@6.7.1.0"));
+        assert!(sw_bom
+            .components
+            .iter()
+            .any(|c| c.purl == "pkg:composer/ppc/cra-badge@1.2.0"));
+        assert!(sw_bom
+            .components
+            .iter()
+            .any(|c| c.purl == "pkg:generic/shopware-app/swagdemoapp@3.0.1"));
+        assert!(sw_bom
+            .components
+            .iter()
+            .any(|c| c.purl == "pkg:npm/bootstrap@5.3.3"));
+
+        let sw_cdx = export_cyclonedx_1_7_json(&sw_bom, false)?;
+        let sw_report = validate_sbom_strict_or_err(&sw_cdx, true)?;
+        assert!(sw_report.valid);
+        Ok(())
     }
 }

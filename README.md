@@ -5,7 +5,7 @@
 
 **SOVECA** is a 100% decentralized, local-first, memory-safe **Rust** toolkit that automates **SBOM generation**, **VEX triage**, **cryptographic attestation**, and **EU Cyber Resilience Act (CRA)** compliance for web, CMS, e-commerce, and helpdesk software stacks (PHP, JavaScript/Node.js, Python).
 
-- **Current Version:** `0.1.0` (Workspace Foundation + Core SBOM/CRA/API Baseline)
+- **Current Version:** `0.2.0` (Multi-Format SBOM Engine, Polyglot PHP/JS/Python Scanners, WordPress & Shopware 6 Adapters)
 - **License:** [Apache License 2.0](https://github.com/WPreier/SOVECA/blob/main/LICENSE) (`SPDX-License-Identifier: Apache-2.0`)
 - **Manufacturer (EU CRA) & Lead Author:** Wolfgang Preier, Sportplatzgasse 3, 7441 Pilgersdorf, Austria — [https://www.ppc.at](https://www.ppc.at) · [preier@ppc.at](mailto:preier@ppc.at) · `+43 664 8585826`
 - **Co-Author:** Antigravity
@@ -23,11 +23,11 @@
 
 ## Workspace Architecture (`crates/`)
 
-| Crate | Responsibility | Status (`0.1.0`) |
+| Crate | Responsibility | Status (`0.2.0`) |
 | --- | --- | --- |
 | `soveca-core` | Canonical `InternalBom`, `InternalVex`, CRA models, digests, `soveca.yaml` parser, CI/CD `ExitCode` (`0`–`4`) | Implemented & Tested |
 | `soveca-regcorpus` | 14-document regulatory baseline, 4-tier Lex-Superior conflict resolver, freshness TTL monitor | Implemented & Tested |
-| `soveca-sbom` | `ComposerLockScanner`, deterministic CycloneDX 1.7 exporter, BSI TR-03183-2 strict validator | Implemented & Tested |
+| `soveca-sbom` | Polyglot `ProjectScanner` (PHP, JS/Node, Python), WordPress/WooCommerce & Shopware 6 adapters, CycloneDX 1.7 JSON/XML & SPDX 3.0.1 JSON-LD exporters, BSI TR-03183-2 / CISA 2026 strict validator | Implemented & Tested |
 | `soveca-vulndb` | Federated cache traits (`OSV`, `ENISA EUVD`, `CIRCL GCVE`, `CISA KEV`, `EPSS`, `GHSA`) + `InMemoryVulnStore` | Baseline Interface |
 | `soveca-vex` | 4-stage VEX evaluator (scope gate, conservative dynamic-dispatch fallback) & OpenVEX v0.2.0 exporter | Core Logic & Exporter |
 | `soveca-attest` | Dual-mode Sigstore types (`local-key`, `keyless-oidc`) & hardened `in-toto` v1 subject-digest verifier | Verifier Active |
@@ -53,10 +53,12 @@ cargo build --release --bin soveca
 # Inspect embedded 4-tier regulatory baseline
 cargo run -p soveca-cli -- reg status --json
 
-# Generate a deterministic BSI TR-03183-2 compliant CycloneDX 1.7 SBOM from a PHP project
-cargo run -p soveca-cli -- sbom generate ./path/to/project --out ./sbom.cdx.json
+# Generate a deterministic BSI TR-03183-2 compliant SBOM (CycloneDX 1.7 JSON/XML or SPDX 3.0.1 JSON-LD)
+cargo run -p soveca-cli -- sbom generate ./path/to/project --format cdx-json --out ./sbom.cdx.json
+cargo run -p soveca-cli -- sbom generate ./path/to/project --format cdx-xml --out ./sbom.cdx.xml
+cargo run -p soveca-cli -- sbom generate ./path/to/project --format spdx-json --out ./sbom.spdx.json
 
-# Validate any SBOM strictly against BSI TR-03183-2 (Exit Code 2 on violations)
+# Validate any SBOM (CDX JSON/XML or SPDX 3.0.1 JSON-LD) strictly against BSI TR-03183-2 (Exit Code 2 on violations)
 cargo run -p soveca-cli -- sbom validate ./sbom.cdx.json --bsi-strict
 
 # Render a bilingual CRA Annex VII Technical Documentation summary (German or English)
