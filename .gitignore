@@ -1,0 +1,15 @@
+# Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# SOVECA runtime caches, SQLite vulnerability databases & build outputs
+.soveca-cache/
+*.db
+*.db-wal
+*.db-shm
+/dist/
+
+# Editor / OS temp files
+.DS_Store
+*.swp
+*~

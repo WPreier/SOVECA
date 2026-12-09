@@ -1,0 +1,19 @@
+[package]
+name = "soveca-vex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "4-stage automated VEX evaluation engine with conservative dynamic-dispatch fallback and OpenVEX export"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+soveca-core.workspace = true
+soveca-vulndb.workspace = true

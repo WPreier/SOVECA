@@ -1,0 +1,18 @@
+[package]
+name = "soveca-vulndb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Local-first federated vulnerability advisory cache interfaces for OSV, EUVD, GCVE, KEV, and EPSS"
+
+[lints]
+workspace = true
+
+[dependencies]
+semver.workspace = true
+serde.workspace = true
+soveca-core.workspace = true

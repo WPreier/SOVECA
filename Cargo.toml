@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/soveca-core",
+    "crates/soveca-regcorpus",
+    "crates/soveca-sbom",
+    "crates/soveca-vulndb",
+    "crates/soveca-vex",
+    "crates/soveca-attest",
+    "crates/soveca-cra",
+    "crates/soveca-api",
+    "crates/soveca-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "Apache-2.0"
+authors = [
+    "Wolfgang Preier <preier@ppc.at>",
+    "Antigravity <noreply@google.com>",
+]
+repository = "https://github.com/WPreier/SOVECA"
+homepage = "https://www.ppc.at"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+thiserror = "2.0"
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+semver = { version = "1.0", features = ["serde"] }
+packageurl = "0.7"
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "signal"] }
+axum = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.16", features = ["v4", "v5"] }
+
+# Test / verification crates
+tempfile = "3.19"
+assert_cmd = "2.2"
+predicates = "3.1"
+tower = { version = "0.5", features = ["util"] }
+
+# Internal workspace crates
+soveca-core = { path = "crates/soveca-core" }
+soveca-regcorpus = { path = "crates/soveca-regcorpus" }
+soveca-sbom = { path = "crates/soveca-sbom" }
+soveca-vulndb = { path = "crates/soveca-vulndb" }
+soveca-vex = { path = "crates/soveca-vex" }
+soveca-attest = { path = "crates/soveca-attest" }
+soveca-cra = { path = "crates/soveca-cra" }
+soveca-api = { path = "crates/soveca-api" }

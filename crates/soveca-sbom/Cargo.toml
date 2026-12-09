@@ -1,0 +1,23 @@
+[package]
+name = "soveca-sbom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Deterministic CycloneDX 1.7 / SPDX 3.0.1 SBOM engine, BSI TR-03183-2 validator, and ecosystem scanners"
+
+[lints]
+workspace = true
+
+[dependencies]
+packageurl.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+soveca-core.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

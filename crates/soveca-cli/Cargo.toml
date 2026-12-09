@@ -1,0 +1,37 @@
+[package]
+name = "soveca-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Static-first CLI entrypoint ('soveca') for Open CRA & VEX Compliance Engine (OCVCE)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "soveca"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+soveca-api.workspace = true
+soveca-attest.workspace = true
+soveca-core.workspace = true
+soveca-cra.workspace = true
+soveca-regcorpus.workspace = true
+soveca-sbom.workspace = true
+soveca-vex.workspace = true
+soveca-vulndb.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+tempfile.workspace = true
