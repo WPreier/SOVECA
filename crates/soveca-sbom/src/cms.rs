@@ -481,20 +481,28 @@ fn parse_wp_headers(prefix: &str) -> BTreeMap<String, String> {
     headers
 }
 
-fn extract_php_string_var(content: &str, var_name: &str) -> Option<String> {
+pub(crate) fn extract_php_string_var(content: &str, var_name: &str) -> Option<String> {
     for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(var_name) {
-            let after_var = rest.trim_start();
-            if let Some(rhs) = after_var.strip_prefix('=') {
-                let cleaned = rhs
-                    .trim()
-                    .trim_end_matches(';')
-                    .trim()
-                    .trim_matches(['\'', '"']);
-                if !cleaned.is_empty() {
-                    return Some(cleaned.to_owned());
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = line[search_from..].find(var_name) {
+            let idx = search_from + rel_idx;
+            let boundary_ok =
+                idx == 0 || matches!(line.as_bytes()[idx - 1], b' ' | b'\t' | b'{' | b';' | b'\r');
+            if boundary_ok {
+                let rest = &line[idx + var_name.len()..];
+                let after_var = rest.trim_start();
+                if let Some(rhs) = after_var.strip_prefix('=') {
+                    let rhs_trim = rhs.trim();
+                    let raw_val = rhs_trim.split([';', '}']).next().unwrap_or(rhs_trim).trim();
+                    let cleaned = raw_val.trim_matches(['\'', '"']).trim();
+                    if !cleaned.is_empty() {
+                        return Some(cleaned.to_owned());
+                    }
                 }
+            }
+            search_from = idx + var_name.len();
+            if search_from >= line.len() {
+                break;
             }
         }
     }
@@ -792,7 +800,7 @@ fn scan_shopware_apps_dir(apps_dir: &Path, bom: &mut InternalBom) -> SovecaResul
     Ok(())
 }
 
-fn extract_json_licenses(val: &Value) -> Vec<String> {
+pub(crate) fn extract_json_licenses(val: &Value) -> Vec<String> {
     match val.get("license") {
         Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_owned()],
         Some(Value::Array(arr)) => arr
@@ -806,7 +814,7 @@ fn extract_json_licenses(val: &Value) -> Vec<String> {
     }
 }
 
-fn extract_simple_xml_tag(xml: &str, tag: &str) -> Option<String> {
+pub(crate) fn extract_simple_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = xml.find(&open)? + open.len();

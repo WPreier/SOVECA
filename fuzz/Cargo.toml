@@ -1,0 +1,50 @@
+[package]
+name = "soveca-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+soveca-attest = { path = "../crates/soveca-attest" }
+soveca-core = { path = "../crates/soveca-core" }
+soveca-cra = { path = "../crates/soveca-cra" }
+soveca-regcorpus = { path = "../crates/soveca-regcorpus" }
+soveca-sbom = { path = "../crates/soveca-sbom" }
+soveca-vex = { path = "../crates/soveca-vex" }
+tempfile = "3.19"
+
+[[bin]]
+name = "fuzz_php_and_phar"
+path = "fuzz_targets/fuzz_php_and_phar.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_js_and_vendored"
+path = "fuzz_targets/fuzz_js_and_vendored.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_python_and_cargo"
+path = "fuzz_targets/fuzz_python_and_cargo.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_cms_adapters"
+path = "fuzz_targets/fuzz_cms_adapters.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_sbom_validator"
+path = "fuzz_targets/fuzz_sbom_validator.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_crypto_and_yaml"
+path = "fuzz_targets/fuzz_crypto_and_yaml.rs"
+doc = false

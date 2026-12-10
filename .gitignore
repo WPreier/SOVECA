@@ -13,3 +13,8 @@
 .DS_Store
 *.swp
 *~
+
+# cargo-fuzz artifacts
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/

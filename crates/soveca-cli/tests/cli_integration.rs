@@ -16,7 +16,7 @@ fn cli_reports_version_and_regulatory_status_json() -> Result<(), Box<dyn std::e
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("0.4.0"));
+        .stdout(predicate::str::contains("1.0.0"));
 
     soveca_cmd()
         .args(["reg", "status", "--json"])
@@ -711,6 +711,212 @@ fn cli_runs_deterministic_full_phase3_check_gate() -> Result<(), Box<dyn std::er
         .assert()
         .success()
         .stdout(predicate::str::contains("\"verified\": true"));
+
+    Ok(())
+}
+
+#[test]
+fn cli_scans_tier2_helpdesk_vendored_and_filters_inactive_modules(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use soveca_core::ArtifactDigests;
+    use soveca_vulndb::{FeedSource, LocalVulnDb, VulnerabilityAdvisory, VulnerabilityStore};
+
+    let tmp = tempfile::tempdir()?;
+    let proj = tmp.path().join("polyglot-cms");
+    std::fs::create_dir_all(proj.join("typo3conf/ext/news"))?;
+    std::fs::create_dir_all(proj.join("typo3conf/ext/legacy_ext"))?;
+    std::fs::create_dir_all(proj.join("app/etc"))?;
+    std::fs::create_dir_all(proj.join("app/code/Acme/Core/etc"))?;
+    std::fs::create_dir_all(proj.join("app/code/Acme/Pay/etc"))?;
+    std::fs::create_dir_all(proj.join("patches"))?;
+    std::fs::create_dir_all(proj.join("core/lib"))?;
+    std::fs::create_dir_all(proj.join("modules/custom/shop_bridge"))?;
+    std::fs::create_dir_all(proj.join("odoo/addons/helpdesk_ticket"))?;
+    std::fs::create_dir_all(proj.join("addons"))?;
+    std::fs::create_dir_all(proj.join("public/vendor"))?;
+    std::fs::create_dir_all(proj.join("assets/js"))?;
+    std::fs::create_dir_all(proj.join(".soveca"))?;
+
+    // 1. TYPO3 active & inactive extensions
+    std::fs::write(
+        proj.join("typo3conf/PackageStates.php"),
+        "<?php return ['packages' => ['news' => ['state' => 'active'], 'legacy_ext' => ['state' => 'inactive']]];",
+    )?;
+    std::fs::write(
+        proj.join("typo3conf/ext/news/ext_emconf.php"),
+        "<?php $EM_CONF['news'] = ['title' => 'News', 'version' => '12.1.0'];",
+    )?;
+    std::fs::write(
+        proj.join("typo3conf/ext/legacy_ext/ext_emconf.php"),
+        "<?php $EM_CONF['legacy_ext'] = ['title' => 'Legacy', 'version' => '0.9.0'];",
+    )?;
+
+    // 2. Magento 2 local modules + inactive state + hotfix patch
+    std::fs::write(
+        proj.join("app/etc/config.php"),
+        "<?php return ['modules' => ['Acme_Core' => 1, 'Acme_Pay' => 0]];",
+    )?;
+    std::fs::write(
+        proj.join("app/code/Acme/Core/etc/module.xml"),
+        "<config><module name=\"Acme_Core\" setup_version=\"2.1.0\"/></config>",
+    )?;
+    std::fs::write(
+        proj.join("app/code/Acme/Pay/etc/module.xml"),
+        "<config><module name=\"Acme_Pay\" setup_version=\"1.4.0\"/></config>",
+    )?;
+    std::fs::write(
+        proj.join("patches/CVE-2026-8888.patch"),
+        "--- a/vendor/magento/module/File.php\n+++ b/vendor/magento/module/File.php\n+ // Fixes CVE-2026-8888\n",
+    )?;
+
+    // 3. Drupal 11 core & custom module
+    std::fs::write(
+        proj.join("core/lib/Drupal.php"),
+        "<?php class Drupal { const VERSION = '11.1.2'; }",
+    )?;
+    std::fs::write(
+        proj.join("modules/custom/shop_bridge/shop_bridge.info.yml"),
+        "name: Shop Bridge\ntype: module\nversion: 1.2.3\n",
+    )?;
+
+    // 4. Odoo core & addon manifest (static parsing without Python exec)
+    std::fs::write(proj.join("odoo/release.py"), "serie = '18.0'\n")?;
+    std::fs::write(
+        proj.join("odoo/addons/helpdesk_ticket/__manifest__.py"),
+        "{\n  'name': 'Helpdesk Ticket',\n  'version': '18.0.1.0',\n  'license': 'LGPL-3',\n  'depends': ['mail'],\n}\n",
+    )?;
+
+    // 5. Zammad Gemfile.lock + .szpm addon
+    std::fs::write(proj.join("VERSION"), "6.5.0\n")?;
+    std::fs::write(
+        proj.join("Gemfile.lock"),
+        "GEM\n  specs:\n    rack (2.2.9)\n    rails (7.1.3)\n      rack (>= 2.2.0)\n",
+    )?;
+    std::fs::write(
+        proj.join("addons/custom_mailer.szpm"),
+        "{\"name\": \"Custom Mailer\", \"version\": \"1.0.5\", \"vendor\": \"PPC\"}\n",
+    )?;
+
+    // 6. Vendored assets: (a) minified jQuery without banner, (b) Bootstrap CSS banner, (c) hash DB hit
+    std::fs::write(
+        proj.join("public/vendor/jquery.min.js"),
+        "!function(){var n={jquery:\"3.7.1\"};window.jQuery=n}();",
+    )?;
+    std::fs::write(
+        proj.join("assets/js/bootstrap.min.css"),
+        "/*!\n * Bootstrap v5.3.3 (https://getbootstrap.com/)\n * SPDX-License-Identifier: MIT\n */",
+    )?;
+    let custom_js = b"/*! Internal widget */ function w(){return 42;}";
+    let custom_sha = ArtifactDigests::from_bytes(custom_js).sha256;
+    std::fs::write(proj.join("assets/js/widget.js"), custom_js)?;
+    std::fs::write(
+        proj.join(".soveca/vendored-hashes.json"),
+        serde_json::to_string_pretty(&serde_json::json!([
+            { "sha256": custom_sha, "name": "ppc-widget", "version": "2.4.0", "license": "Apache-2.0" }
+        ]))?,
+    )?;
+
+    let sbom_out = tmp.path().join("sbom.cdx.json");
+    soveca_cmd()
+        .env("SOURCE_DATE_EPOCH", "1765324800")
+        .args(["sbom", "generate"])
+        .arg(&proj)
+        .args(["--format", "cdx-json", "--out"])
+        .arg(&sbom_out)
+        .assert()
+        .success();
+
+    soveca_cmd()
+        .args(["sbom", "validate"])
+        .arg(&sbom_out)
+        .arg("--bsi-strict")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"valid\": true"));
+
+    let sbom_raw = std::fs::read_to_string(&sbom_out)?;
+    for expected in [
+        "pkg:generic/typo3-extension/news@12.1.0",
+        "pkg:composer/drupal/core@11.1.2",
+        "pkg:generic/odoo-addon/helpdesk_ticket@18.0.1.0",
+        "pkg:gem/rack@2.2.9",
+        "pkg:npm/jquery@3.7.1",
+        "pkg:npm/bootstrap@5.3.3",
+        "pkg:npm/ppc-widget@2.4.0",
+    ] {
+        assert!(
+            sbom_raw.contains(expected),
+            "SBOM output must contain expected component {expected}"
+        );
+    }
+
+    // Seed VulnDB for inactive TYPO3 extension & confirm Stage 1 marks it `not_affected`
+    let db_path = tmp.path().join("vulndb.redb");
+    {
+        let mut db = LocalVulnDb::open(&db_path)?;
+        db.upsert(VulnerabilityAdvisory {
+            id: "CVE-2026-4444".to_owned(),
+            aliases: Vec::new(),
+            source: FeedSource::EnisaEuvd,
+            purl_prefix: "pkg:generic/typo3-extension/legacy_ext".to_owned(),
+            affected_range: "<1.0.0".to_owned(),
+            fixed_version: Some("1.0.0".to_owned()),
+            cvss_score: Some(8.0),
+            epss_score: Some(0.3),
+            actively_exploited: false,
+            summary: "Legacy inactive TYPO3 extension test flaw".to_owned(),
+        })?;
+    }
+
+    let vex_out = tmp.path().join("vex.openvex.json");
+    soveca_cmd()
+        .env("SOURCE_DATE_EPOCH", "1765324800")
+        .args(["vex", "evaluate", "--sbom"])
+        .arg(&sbom_out)
+        .arg("--src")
+        .arg(&proj)
+        .arg("--db")
+        .arg(&db_path)
+        .args(["--format", "openvex", "--out"])
+        .arg(&vex_out)
+        .assert()
+        .success();
+
+    let vex_raw = std::fs::read_to_string(&vex_out)?;
+    assert!(vex_raw.contains("not_affected"));
+    assert!(vex_raw.contains("[cms-state:inactive]"));
+
+    Ok(())
+}
+
+#[test]
+fn cli_runs_self_compliance_dogfooding_against_soveca_workspace(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or("failed to resolve SOVECA workspace root")?;
+    let tmp = tempfile::tempdir()?;
+    let out_dir = tmp.path().join("self-dist");
+
+    soveca_cmd()
+        .env("SOURCE_DATE_EPOCH", "1765324800")
+        .args(["check", "--path"])
+        .arg(workspace_root)
+        .arg("--config")
+        .arg(workspace_root.join("soveca.yaml"))
+        .args(["--lang", "en", "--publish-well-known", "--out"])
+        .arg(&out_dir)
+        .assert()
+        .success();
+
+    let sbom_raw = std::fs::read_to_string(out_dir.join("sbom.cdx.json"))?;
+    assert!(sbom_raw.contains("pkg:cargo/soveca-core@1.0.0"));
+    assert!(out_dir.join("cra-annex-vii.md").is_file());
+    assert!(out_dir.join("cra-annex-vii.json").is_file());
+    assert!(out_dir.join("cra-annex-vii.html").is_file());
+    assert!(out_dir.join(".well-known/cle.json").is_file());
 
     Ok(())
 }

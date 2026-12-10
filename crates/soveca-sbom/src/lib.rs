@@ -5,10 +5,13 @@
 //! Polyglot SBOM & Dependency Engine:
 //! - Deterministic exporters for **CycloneDX 1.7 (JSON & XML)** and **SPDX 3.0.1 (JSON-LD)**
 //! - Strict **BSI TR-03183-2 (v2.1.0/v2.2.0)** & **CISA 2026 Minimum Elements** validator
-//! - Language scanners for **PHP**, **JavaScript/Node.js**, and **Python**
-//! - Tier-1 CMS/Shop adapters for **WordPress/WooCommerce** and **Shopware 6**
+//! - Language scanners for **PHP**, **JavaScript/Node.js**, **Python**, **Rust Cargo**, and **Vendored Assets**
+//! - Tier-1/Tier-2 CMS, Shop & Helpdesk adapters (WordPress, WooCommerce, Shopware 6, TYPO3,
+//!   Magento 2, Drupal, Joomla, PrestaShop, Nextcloud, FreeScout, Zammad, osTicket, Odoo)
 
 pub mod cms;
+pub mod cms_helpdesk;
+pub mod cms_tier2;
 pub mod exporter;
 pub mod scanners;
 pub mod util;
@@ -23,11 +26,19 @@ use soveca_core::{
 use uuid::Uuid;
 
 pub use cms::{Shopware6Adapter, WordPressAdapter};
+pub use cms_helpdesk::{FreeScoutAdapter, OdooAdapter, OsTicketAdapter, ZammadAdapter};
+pub use cms_tier2::{
+    DrupalAdapter, JoomlaAdapter, Magento2Adapter, NextcloudAdapter, PrestaShopAdapter,
+    Typo3Adapter,
+};
 pub use exporter::{
     export_cyclonedx_1_7_json, export_cyclonedx_1_7_xml, export_sbom, export_spdx_3_0_1_jsonld,
     SbomFormat,
 };
-pub use scanners::{ComposerLockScanner, JavaScriptScanner, PhpScanner, PythonScanner};
+pub use scanners::{
+    ComposerLockScanner, JavaScriptScanner, PhpScanner, PythonScanner, RustCargoScanner,
+    VendoredAssetScanner,
+};
 pub use validator::{
     validate_cyclonedx_json, validate_cyclonedx_strict_or_err, validate_cyclonedx_xml,
     validate_sbom, validate_sbom_strict_or_err, validate_spdx_3_0_1_jsonld, ValidationReport,
@@ -43,7 +54,9 @@ pub enum EcosystemKind {
     JavaScriptNpm,
     /// Python (`pyproject.toml`, `uv.lock`, `poetry.lock`, `requirements.txt`, `dist-info`).
     PythonPypi,
-    /// Embedded / vendored frontend libraries detected via hashes or headers.
+    /// Rust (`Cargo.lock`, `Cargo.toml`).
+    RustCargo,
+    /// Embedded / vendored frontend libraries detected via hashes, headers, or signatures.
     VendoredAsset,
 }
 
@@ -57,8 +70,11 @@ pub enum CmsStackKind {
     Typo3,
     Magento2,
     Drupal,
+    Joomla,
+    PrestaShop,
     FreeScout,
     Zammad,
+    OsTicket,
     Odoo,
     Nextcloud,
 }
@@ -142,17 +158,49 @@ impl ProjectScanner {
             seed_hashes.extend(py.seed_hashes);
         }
 
-        let wp_adapter = WordPressAdapter;
-        let sw_adapter = Shopware6Adapter;
-        let wp_detected = wp_adapter.detect(path);
-        let sw_detected = sw_adapter.detect(path);
-        if wp_detected || sw_detected {
+        if RustCargoScanner::can_scan(path) {
+            let cargo_out = RustCargoScanner.collect(path)?;
+            if !cargo_out.components.is_empty() || !cargo_out.seed_hashes.is_empty() {
+                matched_any = true;
+                components.extend(cargo_out.components);
+                dependencies.extend(cargo_out.dependencies);
+                seed_hashes.extend(cargo_out.seed_hashes);
+            }
+        }
+
+        if VendoredAssetScanner::can_scan(path) {
+            let vendored = VendoredAssetScanner.collect(path)?;
+            if !vendored.components.is_empty() {
+                matched_any = true;
+                components.extend(vendored.components);
+                dependencies.extend(vendored.dependencies);
+                seed_hashes.extend(vendored.seed_hashes);
+            }
+        }
+
+        let adapters: [&dyn CmsAdapter; 12] = [
+            &WordPressAdapter,
+            &Shopware6Adapter,
+            &Typo3Adapter,
+            &Magento2Adapter,
+            &DrupalAdapter,
+            &JoomlaAdapter,
+            &PrestaShopAdapter,
+            &NextcloudAdapter,
+            &FreeScoutAdapter,
+            &ZammadAdapter,
+            &OsTicketAdapter,
+            &OdooAdapter,
+        ];
+        let detected_adapters: Vec<&dyn CmsAdapter> =
+            adapters.into_iter().filter(|a| a.detect(path)).collect();
+        if !detected_adapters.is_empty() {
             matched_any = true;
         }
 
         if !matched_any {
             return Err(SovecaError::InvalidInput(format!(
-                "no supported PHP, JS/Node, Python, WordPress, or Shopware 6 artifacts found under '{}'",
+                "no supported PHP, JS/Node, Python, Rust Cargo, vendored asset, or CMS/Shop/Helpdesk artifacts found under '{}'",
                 path.display()
             )));
         }
@@ -169,11 +217,8 @@ impl ProjectScanner {
             dependencies,
         };
 
-        if wp_detected {
-            wp_adapter.enrich(path, &mut bom)?;
-        }
-        if sw_detected {
-            sw_adapter.enrich(path, &mut bom)?;
+        for adapter in detected_adapters {
+            adapter.enrich(path, &mut bom)?;
         }
 
         bom.canonicalize();

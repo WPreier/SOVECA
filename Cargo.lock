@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-api"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-attest"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1654,11 +1654,12 @@ dependencies = [
 
 [[package]]
 name = "soveca-cli"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "assert_cmd",
  "chrono",
  "clap",
+ "flate2",
  "predicates",
  "serde_json",
  "soveca-api",
@@ -1676,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-core"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "hex",
  "serde",
@@ -1689,7 +1690,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-cra"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "hex",
@@ -1704,7 +1705,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-regcorpus"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -1718,7 +1719,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-sbom"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "hex",
@@ -1733,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-vex"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "petgraph",
@@ -1748,7 +1749,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-vulndb"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "flate2",

@@ -38,4 +38,19 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Workspace Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+      - name: Run Self-Compliance Dogfooding Gate
+        run: ./scripts/self-compliance.sh
+
+  cargo-deny:
+    name: Supply-Chain Policy (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Check licenses, advisories, bans & sources
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features

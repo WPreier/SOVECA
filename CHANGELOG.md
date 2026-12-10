@@ -4,6 +4,23 @@ All notable changes to **SOVECA — Open CRA & VEX Compliance Engine (OCVCE)** a
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] — 2026-12-10
+
+### Added
+- **Tier-2 CMS, E-Commerce & Helpdesk Adapters (`soveca-sbom`, AP 4.1):**
+  - Added 6 Tier-2 CMS/E-Commerce adapters (`crates/soveca-sbom/src/cms_tier2.rs`): **TYPO3 CMS** (`PackageStates.php` active/inactive gating & `ext_emconf.php`), **Magento 2 / Adobe Commerce** (`app/etc/config.php` module activation gating, `app/code/*/*/etc/module.xml`, `patches/*.patch` CVE hotfix mapping), **Drupal 10/11** (`core/lib/Drupal.php`, `*.info.yml`, `recipe.yml`), **Joomla CMS**, **PrestaShop**, and **Nextcloud**.
+  - Added 4 Helpdesk & Business adapters (`crates/soveca-sbom/src/cms_helpdesk.rs`): **FreeScout** (`config/app.php`, `Modules/*/module.json`), **Zammad** (`VERSION`, `Gemfile.lock` Ruby gems & relationship edges, `*.szpm` add-ons), **osTicket** (`bootstrap.php`, `include/plugins/*/plugin.php`), and **Odoo** (`odoo/release.py` and static `*__manifest__.py` dict parsing with zero Python code execution).
+  - Updated `soveca-vex` Stage 1 (`evaluate_finding_full`) so disabled CMS/shop modules tagged `[cms-state:inactive]` cleanly resolve to `not_affected` (`vulnerable_code_not_in_execute_path`).
+- **Vendored-JS & Frontend Asset Detector (`soveca-sbom`, AP 4.2):**
+  - Added `VendoredAssetScanner` (`crates/soveca-sbom/src/scanners/vendored.rs`) with bounded traversal (`16 MiB` file cap, `10,000` files, symlink skipping), physical SHA-256 hash matching (`.soveca/vendored-hashes.json`), linear header/SPDX comment banner parsing, minified constant signatures (jQuery, Bootstrap, Lodash, Moment.js, TinyMCE, CKEditor, DOMPurify, DataTables), and unambiguous versioned filename detection.
+- **Native Rust Cargo Scanner, Self-Compliance Dogfooding & SLSA Level 3 (`AP 4.3`):**
+  - Added pure-Rust `RustCargoScanner` (`crates/soveca-sbom/src/scanners/rust_cargo.rs`) parsing `Cargo.lock` v3/v4 checksums, dependency edges, and workspace `Cargo.toml` Runtime vs. Dev scope BFS (`pkg:cargo/...`).
+  - Added root `soveca.yaml`, executable `./scripts/self-compliance.sh` dogfooding gate, `cargo-deny` CI gate (`.github/workflows/ci.yml`), and deterministic cross-`gnu`/`musl` SLSA Build Level 3 workflow (`.github/workflows/release-slsa.yml`).
+- **Fuzzing Harness, Security Regression Suite & GA Documentation (`AP 4.4`):**
+  - Added isolated `fuzz/` (`cargo-fuzz` / LibFuzzer) harness covering 6 targets (`fuzz_php_and_phar`, `fuzz_js_and_vendored`, `fuzz_python_and_cargo`, `fuzz_cms_adapters`, `fuzz_sbom_validator`, `fuzz_crypto_and_yaml`).
+  - Added adversarial regression suite (`crates/soveca-cli/tests/security_fuzz_regression.rs`) covering ReDoS linear-time immunity, `32 MiB` & `128 MiB` gzip decompression-bomb guards, path-traversal/cycle resistance, and `ExitCode 3` cryptographic negative checks (including 1-bit SHA-256 / SHA-512 flips).
+  - Published English GA documentation: [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md), [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md), and [`docs/SECURITY-AUDIT.md`](docs/SECURITY-AUDIT.md).
+
 ## [0.4.0] — 2026-12-09
 
 ### Added

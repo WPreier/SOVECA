@@ -1,0 +1,74 @@
+schema_version: "1"
+
+product:
+  name: "soveca"
+  version: "1.0.0"
+  license: "Apache-2.0"
+  cra_category: "standard"          # standard | important_class_1 | important_class_2 | critical
+  support_period_months: 60         # EU CRA Art. 13(8) default minimum support period
+  eol_date: "2031-12-31"
+  authors:
+    - "Wolfgang Preier <preier@ppc.at>"
+    - "Antigravity (Co-Author)"
+  manufacturer:
+    name: "Wolfgang Preier"
+    postal_address: "Sportplatzgasse 3, 7441 Pilgersdorf, Austria"
+    website: "https://www.ppc.at"
+    email: "preier@ppc.at"
+    phone: "+43 664 8585826"
+    csaf_base_url: "https://www.ppc.at/.well-known/csaf/"
+
+regulatory:
+  auto_sync: true
+  max_age_days: 30
+  strict_freshness: false
+  precedence_hierarchy: "eu_reg > eu_dir_national > harmonized_eu > bsi_tr_03183"
+  redact_pii: true                  # GDPR Art. 5: strip local developer paths and tokens
+
+sbom:
+  formats:
+    - "cyclonedx-1.7-json"
+    - "spdx-3.0.1-json"
+  bsi_tr_03183_strict: true
+  include_dev_dependencies: false
+  adapters:
+    - "auto"
+    - "cargo"
+    - "composer"
+    - "npm"
+
+vex:
+  formats:
+    - "openvex"
+    - "cyclonedx-vex"
+    - "csaf-2.0"
+  reachability:
+    enabled: true
+    languages:
+      - "php"
+      - "javascript"
+      - "typescript"
+      - "python"
+    conservative_dynamic_dispatch: true
+  policy_file: ".soveca/vex-policy.yaml"
+  fail_on:
+    exploited_kev_or_euvd: true
+    min_cvss_score: 7.0
+    max_epss_percentile: 0.70
+
+attestation:
+  mode: "local-key"                 # local-key | keyless-oidc
+  private_key_env: "SOVECA_SIGNING_KEY_PEM"
+  ppc_seals:
+    enabled: false                  # Opt-in only (100% local-first / zero-cloud default)
+    base_url: "https://seals.ppc.at"
+    client_id_env: "SOVECA_PPC_SEALS_CLIENT"
+    hmac_secret_env: "SOVECA_PPC_SEALS_SECRET"
+    pinned_pubkey_file: ".soveca/seals-dienst-pubkey.json"
+    anchor_artifacts:
+      - "sbom"
+      - "vex"
+      - "sigstore-bundle"
+      - "cra-dossier"
+      - "awareness-log"
+    salt_awareness_entries: true

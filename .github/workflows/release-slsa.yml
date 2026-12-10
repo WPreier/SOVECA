@@ -1,0 +1,74 @@
+name: Reproducible Release & SLSA Level 3
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+  SOURCE_DATE_EPOCH: 1765324800
+
+jobs:
+  build-reproducible:
+    name: Build Reproducible Static Binaries (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            use_zigbuild: false
+          - target: x86_64-unknown-linux-musl
+            use_zigbuild: true
+          - target: aarch64-unknown-linux-musl
+            use_zigbuild: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cargo-zigbuild (for static musl targets)
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build deterministic binary
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/soveca"
+        run: |
+          if [ "${{ matrix.use_zigbuild }}" = "true" ]; then
+            cargo zigbuild --release --locked --bin soveca --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --bin soveca --target ${{ matrix.target }}
+          fi
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/soveca" "dist/soveca-${{ matrix.target }}"
+          sha256sum "dist/soveca-${{ matrix.target }}" > "dist/soveca-${{ matrix.target }}.sha256"
+
+      - name: Generate self-compliance bundle (SBOM, Annex VII, .well-known)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          ./scripts/self-compliance.sh
+          mkdir -p dist/self-compliance
+          cp -r target/self-compliance/bundle-en/* dist/self-compliance/
+
+      - name: Generate SLSA Level 3 Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/soveca-${{ matrix.target }}"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: soveca-${{ matrix.target }}
+          path: dist/

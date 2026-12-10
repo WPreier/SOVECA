@@ -131,6 +131,29 @@ pub fn evaluate_finding_full(
         };
     }
 
+    // Stage 1b: Explicitly disabled/inactive CMS or shop module gate (`[cms-state:inactive]`).
+    if !include_dev_in_release
+        && component
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("[cms-state:inactive]"))
+    {
+        return EvaluatedFinding {
+            decided_at: EvaluationStage::Stage1ScopeGate,
+            statement: VexStatement {
+                vulnerability_id: advisory.id.clone(),
+                products: vec![component.purl.clone()],
+                status: VexStatus::NotAffected,
+                justification: Some(VexJustification::VulnerableCodeNotInExecutePath),
+                impact_statement: format!(
+                    "CMS/shop component {} is marked [cms-state:inactive] in active runtime configuration.",
+                    component.purl
+                ),
+                timestamp_utc: timestamp_utc.to_owned(),
+            },
+        };
+    }
+
     // Stage 3: Patch / Fixed-version mitigation check.
     if let Some(false) = advisory.is_version_before_fix(&component.version) {
         let fix = advisory.fixed_version.as_deref().unwrap_or("patched");
