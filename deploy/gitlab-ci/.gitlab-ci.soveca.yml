@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reference GitLab CI job executing SOVECA locally or air-gapped with an offline VulnDB snapshot
+
+stages:
+  - compliance
+
+soveca_cra_gate:
+  stage: compliance
+  image: rust:1.87-bookworm
+  variables:
+    SOURCE_DATE_EPOCH: "1765270800"
+  script:
+    - cargo build --release --bin soveca
+    - ./target/release/soveca reg status --strict-freshness --max-age-days 30
+    - ./target/release/soveca check --path . --config examples/soveca.yaml --lang en --out ./cra-dist --publish-well-known
+    - ./target/release/soveca sbom validate ./cra-dist/sbom.cdx.json --bsi-strict
+  artifacts:
+    when: always
+    paths:
+      - cra-dist/
+    expire_in: 90 days

@@ -7,14 +7,20 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "EU CRA Annex VII dossier renderer (DE/EN), Article 14 awareness hash-journal, DelVO 2026/881 embargo gate, and .well-known generators"
+description = "EU CRA Annex VII dossier renderer (DE/EN), Article 14 awareness journal & ENISA SRP drafter, DelVO 2026/881 embargo gate, and .well-known / ECMA-428 CLE generators"
 
 [lints]
 workspace = true
 
 [dependencies]
 chrono.workspace = true
+hex.workspace = true
+rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 soveca-core.workspace = true
 soveca-regcorpus.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -232,13 +232,56 @@ impl Default for VexConfig {
     }
 }
 
+/// Optional EU-hosted post-quantum & eIDAS transparency anchor settings (`enabled: false` default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PpcSealsConfig {
+    /// Strict opt-in toggle (`false` preserves 100% local-first / zero-cloud behavior).
+    pub enabled: bool,
+    /// Service endpoint (customizable for any compatible `ppc-sealservice` instance).
+    pub base_url: String,
+    /// Environment variable holding the SD-01 client identifier.
+    pub client_id_env: String,
+    /// Environment variable holding the HMAC-SHA256 tenant secret.
+    pub hmac_secret_env: String,
+    /// Path to locally pinned public key JSON for offline verification.
+    pub pinned_pubkey_file: String,
+    /// Artifact classes submitted in batch anchor runs.
+    pub anchor_artifacts: Vec<String>,
+    /// Enforce 32-byte CSPRNG salt for Article 14 awareness logs (`SHA-256(salt || digest)`).
+    pub salt_awareness_entries: bool,
+}
+
+impl Default for PpcSealsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "https://seals.ppc.at".to_owned(),
+            client_id_env: "SOVECA_PPC_SEALS_CLIENT".to_owned(),
+            hmac_secret_env: "SOVECA_PPC_SEALS_SECRET".to_owned(),
+            pinned_pubkey_file: ".soveca/seals-dienst-pubkey.json".to_owned(),
+            anchor_artifacts: vec![
+                "sbom".to_owned(),
+                "vex".to_owned(),
+                "sigstore-bundle".to_owned(),
+                "cra-dossier".to_owned(),
+                "awareness-log".to_owned(),
+            ],
+            salt_awareness_entries: true,
+        }
+    }
+}
+
 /// Attestation mode configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AttestationConfig {
     /// `"local-key"` or `"keyless-oidc"`.
     pub mode: String,
     /// Environment variable holding PEM private key in `local-key` mode.
     pub private_key_env: String,
+    /// Optional transparency anchor extension (`enabled: false` default).
+    pub ppc_seals: PpcSealsConfig,
 }
 
 impl Default for AttestationConfig {
@@ -246,6 +289,7 @@ impl Default for AttestationConfig {
         Self {
             mode: "local-key".to_owned(),
             private_key_env: "SOVECA_SIGNING_KEY_PEM".to_owned(),
+            ppc_seals: PpcSealsConfig::default(),
         }
     }
 }

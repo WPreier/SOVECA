@@ -7,12 +7,19 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Runtime legal baseline registry, 4-tier Lex-Superior conflict resolver, and bundle freshness checker"
+description = "Runtime legal baseline registry, 4-tier Lex-Superior conflict resolver, signed bundles, and freshness checker"
 
 [lints]
 workspace = true
 
 [dependencies]
 chrono.workspace = true
+flate2.workspace = true
+reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+soveca-attest.workspace = true
 soveca-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

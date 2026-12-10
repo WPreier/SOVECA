@@ -1616,13 +1616,21 @@ dependencies = [
 
 [[package]]
 name = "soveca-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
+ "chrono",
+ "reqwest",
  "serde",
  "serde_json",
+ "soveca-attest",
  "soveca-core",
+ "soveca-cra",
  "soveca-regcorpus",
+ "soveca-sbom",
+ "soveca-vex",
+ "soveca-vulndb",
+ "tempfile",
  "tokio",
  "tower",
  "tracing",
@@ -1630,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-attest"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1646,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "assert_cmd",
  "chrono",
@@ -1668,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "serde",
@@ -1681,27 +1689,36 @@ dependencies = [
 
 [[package]]
 name = "soveca-cra"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
+ "hex",
+ "rand_core",
  "serde",
  "serde_json",
+ "sha2",
  "soveca-core",
  "soveca-regcorpus",
+ "tempfile",
 ]
 
 [[package]]
 name = "soveca-regcorpus"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
+ "flate2",
+ "reqwest",
  "serde",
+ "serde_json",
+ "soveca-attest",
  "soveca-core",
+ "tempfile",
 ]
 
 [[package]]
 name = "soveca-sbom"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "hex",
@@ -1716,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-vex"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "petgraph",
@@ -1731,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "soveca-vulndb"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "flate2",

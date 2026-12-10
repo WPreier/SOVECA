@@ -4,11 +4,24 @@
 
 //! Regulatory corpus metadata, 4-tier Lex-Superior conflict resolution, and freshness checks.
 
+pub mod bundle;
+
 use std::fmt;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use soveca_core::{SovecaError, SovecaResult};
+
+pub use bundle::{
+    default_conflict_resolutions, export_signed_bundle_file, sign_regulatory_bundle,
+    sync_regulatory_state, verify_signed_bundle_bytes, verify_signed_bundle_file,
+    ActiveRegulatoryState, RegulatoryBundle, SignedRegulatoryBundle, REG_BUNDLE_PREDICATE_TYPE,
+    REG_BUNDLE_SCHEMA, REG_BUNDLE_SUBJECT_NAME,
+};
+
+/// Canonical 4-tier Lex-Superior normative precedence expression.
+pub const CANONICAL_HIERARCHY: &str =
+    "Rank 1 (EU Reg) > Rank 2 (EU Dir & AT Law) > Rank 3 (Harmonized Std) > Rank 4 (BSI TR-03183)";
 
 /// Four-tier normative precedence hierarchy enforced by SOVECA.
 ///
@@ -71,110 +84,51 @@ pub struct LegalInstrument {
     pub rank: LegalRank,
     /// Official reference (CELEX, ELI, RIS ID, or BSI version).
     pub official_ref: String,
+    /// Optional statutory application / publication date (`YYYY-MM-DD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_date: Option<String>,
+    /// Optional SHA-256 hash of the canonical normalized legal text file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+}
+
+fn inst(
+    doc_id: &str,
+    title: &str,
+    jurisdiction: &str,
+    rank: LegalRank,
+    official_ref: &str,
+    effective_date: &str,
+) -> LegalInstrument {
+    LegalInstrument {
+        doc_id: doc_id.to_owned(),
+        title: title.to_owned(),
+        jurisdiction: jurisdiction.to_owned(),
+        rank,
+        official_ref: official_ref.to_owned(),
+        effective_date: Some(effective_date.to_owned()),
+        content_sha256: None,
+    }
 }
 
 /// Returns the embedded baseline registry of all 14 core statutory and normative instruments.
 #[must_use]
 pub fn baseline_corpus() -> Vec<LegalInstrument> {
     vec![
-        LegalInstrument {
-            doc_id: "EU-CRA-2024-2847".to_owned(),
-            title: "Regulation (EU) 2024/2847 — Cyber Resilience Act (CRA)".to_owned(),
-            jurisdiction: "EU".to_owned(),
-            rank: LegalRank::Rank1EuRegulation,
-            official_ref: "CELEX: 32024R2847".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "EU-CRA-DVO-2025-2392".to_owned(),
-            title: "Implementing Regulation (EU) 2025/2392 — Technical Description of Important/Critical Products".to_owned(),
-            jurisdiction: "EU".to_owned(),
-            rank: LegalRank::Rank1EuRegulation,
-            official_ref: "CELEX: 32025R2392".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "EU-CRA-DELVO-2026-881".to_owned(),
-            title: "Delegated Regulation (EU) 2026/881 — Cybersecurity Grounds for Delayed Notifications".to_owned(),
-            jurisdiction: "EU".to_owned(),
-            rank: LegalRank::Rank1EuRegulation,
-            official_ref: "CELEX: 32026R0881".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "EU-DSGVO-2016-679".to_owned(),
-            title: "Regulation (EU) 2016/679 — General Data Protection Regulation (GDPR)".to_owned(),
-            jurisdiction: "EU".to_owned(),
-            rank: LegalRank::Rank1EuRegulation,
-            official_ref: "CELEX: 02016R0679-20160504".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "EU-CSA-2019-881".to_owned(),
-            title: "Regulation (EU) 2019/881 — EU Cybersecurity Act (ENISA)".to_owned(),
-            jurisdiction: "EU".to_owned(),
-            rank: LegalRank::Rank1EuRegulation,
-            official_ref: "CELEX: 32019R0881".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "EU-PLD-2024-2853".to_owned(),
-            title: "Directive (EU) 2024/2853 — Liability for Defective Products (incl. Software)".to_owned(),
-            jurisdiction: "EU".to_owned(),
-            rank: LegalRank::Rank2EuDirectiveOrNationalLaw,
-            official_ref: "CELEX: 32024L2853".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "EU-NIS2-2022-2555".to_owned(),
-            title: "Directive (EU) 2022/2555 — NIS-2 Directive & ENISA EUVD".to_owned(),
-            jurisdiction: "EU".to_owned(),
-            rank: LegalRank::Rank2EuDirectiveOrNationalLaw,
-            official_ref: "CELEX: 32022L2555".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "AT-NISG-2026".to_owned(),
-            title: "Austrian Network and Information System Security Act (NISG 2026)".to_owned(),
-            jurisdiction: "AT".to_owned(),
-            rank: LegalRank::Rank2EuDirectiveOrNationalLaw,
-            official_ref: "RIS: 20013065 / BGBl. I Nr. 94/2025".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "AT-DSG".to_owned(),
-            title: "Austrian Data Protection Act (Datenschutzgesetz — DSG)".to_owned(),
-            jurisdiction: "AT".to_owned(),
-            rank: LegalRank::Rank2EuDirectiveOrNationalLaw,
-            official_ref: "RIS: 10001597".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "AT-PHG".to_owned(),
-            title: "Austrian Product Liability Act (Produkthaftungsgesetz — PHG)".to_owned(),
-            jurisdiction: "AT".to_owned(),
-            rank: LegalRank::Rank2EuDirectiveOrNationalLaw,
-            official_ref: "RIS: 10002864".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "BSI-TR-03183-1-v1.0.0".to_owned(),
-            title: "BSI TR-03183-1 v1.0.0 — Cyber Resilience Requirements (General)".to_owned(),
-            jurisdiction: "DE".to_owned(),
-            rank: LegalRank::Rank4TechnicalGuidelineBsi,
-            official_ref: "BSI TR-03183-1 v1.0.0".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "BSI-TR-03183-2-DE".to_owned(),
-            title: "BSI TR-03183-2 (DE) — Anforderungen an SBOM".to_owned(),
-            jurisdiction: "DE".to_owned(),
-            rank: LegalRank::Rank4TechnicalGuidelineBsi,
-            official_ref: "BSI TR-03183-2 DE".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "BSI-TR-03183-2-v2.2.0-EN".to_owned(),
-            title: "BSI TR-03183-2 v2.2.0 (EN) — Software Bill of Materials (SBOM)".to_owned(),
-            jurisdiction: "DE".to_owned(),
-            rank: LegalRank::Rank4TechnicalGuidelineBsi,
-            official_ref: "BSI TR-03183-2 v2.2.0 EN".to_owned(),
-        },
-        LegalInstrument {
-            doc_id: "BSI-TR-03183-3-v1.0.0".to_owned(),
-            title: "BSI TR-03183-3 v1.0.0 — Vulnerability Reports & Notifications".to_owned(),
-            jurisdiction: "DE".to_owned(),
-            rank: LegalRank::Rank4TechnicalGuidelineBsi,
-            official_ref: "BSI TR-03183-3 v1.0.0".to_owned(),
-        },
+        inst("EU-CRA-2024-2847", "Regulation (EU) 2024/2847 — Cyber Resilience Act (CRA)", "EU", LegalRank::Rank1EuRegulation, "CELEX: 32024R2847", "2024-11-20"),
+        inst("EU-CRA-DVO-2025-2392", "Implementing Regulation (EU) 2025/2392 — Technical Description of Important/Critical Products", "EU", LegalRank::Rank1EuRegulation, "CELEX: 32025R2392", "2025-11-21"),
+        inst("EU-CRA-DELVO-2026-881", "Delegated Regulation (EU) 2026/881 — Cybersecurity Grounds for Delayed Notifications", "EU", LegalRank::Rank1EuRegulation, "CELEX: 32026R0881", "2026-04-20"),
+        inst("EU-DSGVO-2016-679", "Regulation (EU) 2016/679 — General Data Protection Regulation (GDPR)", "EU", LegalRank::Rank1EuRegulation, "CELEX: 02016R0679-20160504", "2018-05-25"),
+        inst("EU-CSA-2019-881", "Regulation (EU) 2019/881 — EU Cybersecurity Act (ENISA)", "EU", LegalRank::Rank1EuRegulation, "CELEX: 32019R0881", "2019-06-27"),
+        inst("EU-PLD-2024-2853", "Directive (EU) 2024/2853 — Liability for Defective Products (incl. Software)", "EU", LegalRank::Rank2EuDirectiveOrNationalLaw, "CELEX: 32024L2853", "2024-12-08"),
+        inst("EU-NIS2-2022-2555", "Directive (EU) 2022/2555 — NIS-2 Directive & ENISA EUVD", "EU", LegalRank::Rank2EuDirectiveOrNationalLaw, "CELEX: 32022L2555", "2023-01-16"),
+        inst("AT-NISG-2026", "Austrian Network and Information System Security Act (NISG 2026)", "AT", LegalRank::Rank2EuDirectiveOrNationalLaw, "RIS: 20013065 / BGBl. I Nr. 94/2025", "2026-10-01"),
+        inst("AT-DSG", "Austrian Data Protection Act (Datenschutzgesetz — DSG)", "AT", LegalRank::Rank2EuDirectiveOrNationalLaw, "RIS: 10001597", "2018-05-25"),
+        inst("AT-PHG", "Austrian Product Liability Act (Produkthaftungsgesetz — PHG)", "AT", LegalRank::Rank2EuDirectiveOrNationalLaw, "RIS: 10002864", "1988-07-01"),
+        inst("BSI-TR-03183-1-v1.0.0", "BSI TR-03183-1 v1.0.0 — Cyber Resilience Requirements (General)", "DE", LegalRank::Rank4TechnicalGuidelineBsi, "BSI TR-03183-1 v1.0.0", "2025-07-01"),
+        inst("BSI-TR-03183-2-DE", "BSI TR-03183-2 (DE) — Anforderungen an SBOM", "DE", LegalRank::Rank4TechnicalGuidelineBsi, "BSI TR-03183-2 DE", "2025-07-01"),
+        inst("BSI-TR-03183-2-v2.2.0-EN", "BSI TR-03183-2 v2.2.0 (EN) — Software Bill of Materials (SBOM)", "DE", LegalRank::Rank4TechnicalGuidelineBsi, "BSI TR-03183-2 v2.2.0 EN", "2026-03-01"),
+        inst("BSI-TR-03183-3-v1.0.0", "BSI TR-03183-3 v1.0.0 — Vulnerability Reports & Notifications", "DE", LegalRank::Rank4TechnicalGuidelineBsi, "BSI TR-03183-3 v1.0.0", "2025-07-01"),
     ]
 }
 

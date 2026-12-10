@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reference Woodpecker / Forgejo CI pipeline for self-hosted Git forges
+
+when:
+  event: [push, pull_request, tag]
+
+steps:
+  - name: soveca-compliance-gate
+    image: rust:1.87-bookworm
+    environment:
+      SOURCE_DATE_EPOCH: "1765270800"
+    commands:
+      - cargo build --release --bin soveca
+      - ./target/release/soveca check --path . --config examples/soveca.yaml --lang de --out ./cra-dist --publish-well-known
+      - ./target/release/soveca sbom validate ./cra-dist/sbom.cdx.json --bsi-strict

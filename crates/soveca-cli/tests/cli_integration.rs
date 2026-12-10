@@ -16,7 +16,7 @@ fn cli_reports_version_and_regulatory_status_json() -> Result<(), Box<dyn std::e
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("0.3.0"));
+        .stdout(predicate::str::contains("0.4.0"));
 
     soveca_cmd()
         .args(["reg", "status", "--json"])
@@ -411,6 +411,306 @@ fn cli_runs_full_phase2_pipeline_db_vex_reachability_and_sigstore_attest(
         .arg(keys_dir.join("soveca.pub.pem"))
         .assert()
         .code(3);
+
+    Ok(())
+}
+
+#[test]
+fn cli_exports_verifies_and_imports_signed_regulatory_bundles(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let keys1 = tmp.path().join("keys1");
+    let keys2 = tmp.path().join("keys2");
+
+    soveca_cmd()
+        .args(["attest", "keygen", "--alg", "ed25519", "--out-dir"])
+        .arg(&keys1)
+        .assert()
+        .success();
+    soveca_cmd()
+        .args(["attest", "keygen", "--alg", "ed25519", "--out-dir"])
+        .arg(&keys2)
+        .assert()
+        .success();
+
+    let reg_bundle = tmp.path().join("reg-bundle.json.gz");
+    let state_file = tmp.path().join("regulatory-active.json");
+
+    soveca_cmd()
+        .env("SOURCE_DATE_EPOCH", "1765270800")
+        .args(["reg", "export", "--key"])
+        .arg(keys1.join("soveca.key.pem"))
+        .arg("--out")
+        .arg(&reg_bundle)
+        .args(["--bundle-version", "2026.12.9"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"instrument_count\": 14"));
+
+    // Correct public key succeeds
+    soveca_cmd()
+        .arg("reg")
+        .arg("verify")
+        .arg(&reg_bundle)
+        .arg("--pubkey")
+        .arg(keys1.join("soveca.pub.pem"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"verified\": true"));
+
+    // Wrong public key fails with Exit Code 3
+    soveca_cmd()
+        .arg("reg")
+        .arg("verify")
+        .arg(&reg_bundle)
+        .arg("--pubkey")
+        .arg(keys2.join("soveca.pub.pem"))
+        .assert()
+        .code(3);
+
+    // Import activates state & strict freshness check succeeds
+    soveca_cmd()
+        .env("SOURCE_DATE_EPOCH", "1765270800")
+        .arg("reg")
+        .arg("import")
+        .arg(&reg_bundle)
+        .arg("--pubkey")
+        .arg(keys1.join("soveca.pub.pem"))
+        .arg("--state")
+        .arg(&state_file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "\"bundle_version\": \"2026.12.9\"",
+        ));
+
+    soveca_cmd()
+        .env("SOURCE_DATE_EPOCH", "1765270800")
+        .args(["reg", "status", "--json", "--strict-freshness", "--state"])
+        .arg(&state_file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"is_fresh\": true"))
+        .stdout(predicate::str::contains(
+            "\"bundle_version\": \"2026.12.9\"",
+        ));
+
+    Ok(())
+}
+
+#[test]
+fn cli_compiles_full_dossier_article14_journal_srp_and_well_known(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let sbom_path = tmp.path().join("sbom.cdx.json");
+    let vex_path = tmp.path().join("vex.openvex.json");
+    std::fs::write(
+        &sbom_path,
+        r#"{"bomFormat":"CycloneDX","specVersion":"1.7","components":[{"name":"pkg/a","version":"1.0.0"}]}"#,
+    )?;
+    std::fs::write(&vex_path, r#"{"statements":[{"status":"not_affected"}]}"#)?;
+
+    // Dossier JSON & HTML with SBOM + VEX evidence
+    let dossier_html = tmp.path().join("dossier.html");
+    let dossier_json = tmp.path().join("dossier.json");
+    soveca_cmd()
+        .env("SOURCE_DATE_EPOCH", "1765270800")
+        .args([
+            "cra", "dossier", "--lang", "de", "--format", "html", "--sbom",
+        ])
+        .arg(&sbom_path)
+        .arg("--vex")
+        .arg(&vex_path)
+        .arg("--out")
+        .arg(&dossier_html)
+        .assert()
+        .success();
+    let html_text = std::fs::read_to_string(&dossier_html)?;
+    assert!(html_text.contains("<!DOCTYPE html>"));
+    assert!(html_text.contains("<html lang=\"de\">"));
+    assert!(html_text.contains("Annex I Part II"));
+
+    soveca_cmd()
+        .env("SOURCE_DATE_EPOCH", "1765270800")
+        .args([
+            "cra", "dossier", "--lang", "en", "--format", "json", "--sbom",
+        ])
+        .arg(&sbom_path)
+        .arg("--vex")
+        .arg(&vex_path)
+        .arg("--out")
+        .arg(&dossier_json)
+        .assert()
+        .success();
+    let json_text = std::fs::read_to_string(&dossier_json)?;
+    assert!(json_text.contains("\"schema_version\": \"soveca-cra-dossier/1\""));
+
+    // Article 14 persistent salted hash-chain + tamper detection
+    let journal = tmp.path().join("article14-journal.jsonl");
+    soveca_cmd()
+        .args([
+            "cra",
+            "article14",
+            "log",
+            "--cve",
+            "CVE-2026-88001",
+            "--awareness-utc",
+            "2026-12-09T10:00:00Z",
+            "--actively-exploited",
+            "--salt",
+            "--journal",
+        ])
+        .arg(&journal)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"salted_anchor_sha256\""));
+
+    soveca_cmd()
+        .args([
+            "cra",
+            "article14",
+            "log",
+            "--cve",
+            "CVE-2026-88002",
+            "--awareness-utc",
+            "2026-12-09T12:00:00Z",
+            "--journal",
+        ])
+        .arg(&journal)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"entry_index\": 1"));
+
+    soveca_cmd()
+        .args(["cra", "article14", "verify", "--journal"])
+        .arg(&journal)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"entry_count\": 2"));
+
+    let raw_j = std::fs::read_to_string(&journal)?;
+    std::fs::write(&journal, raw_j.replace("CVE-2026-88001", "CVE-2026-99999"))?;
+    soveca_cmd()
+        .args(["cra", "article14", "verify", "--journal"])
+        .arg(&journal)
+        .assert()
+        .code(3);
+
+    // Article 14 ENISA SRP Draft
+    soveca_cmd()
+        .args([
+            "cra",
+            "article14",
+            "draft",
+            "--cve",
+            "CVE-2026-88001",
+            "--awareness-utc",
+            "2026-12-09T10:00:00Z",
+            "--actively-exploited",
+            "--lang",
+            "de",
+            "--stage",
+            "all",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"public_embargo_active\": true"))
+        .stdout(predicate::str::contains("AMBER+STRICT"));
+
+    // publish-files Embargo Gate blocks unpatched 0-day (Exit Code 1), succeeds with patch
+    let webroot = tmp.path().join("webroot");
+    soveca_cmd()
+        .args(["cra", "publish-files", "--actively-exploited", "--out"])
+        .arg(&webroot)
+        .assert()
+        .code(1);
+
+    soveca_cmd()
+        .env("SOURCE_DATE_EPOCH", "1765270800")
+        .args([
+            "cra",
+            "publish-files",
+            "--actively-exploited",
+            "--patch-available",
+            "--out",
+        ])
+        .arg(&webroot)
+        .assert()
+        .success();
+    assert!(webroot.join(".well-known/cle.json").is_file());
+    assert!(webroot.join(".well-known/security.txt").is_file());
+    assert!(webroot
+        .join(".well-known/csaf/provider-metadata.json")
+        .is_file());
+    assert!(webroot.join(".well-known/csaf/index.txt").is_file());
+    assert!(webroot.join(".well-known/csaf/changes.csv").is_file());
+
+    Ok(())
+}
+
+#[test]
+fn cli_runs_deterministic_full_phase3_check_gate() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let proj = tmp.path().join("shop");
+    std::fs::create_dir_all(&proj)?;
+    std::fs::write(
+        proj.join("composer.lock"),
+        r#"{
+            "packages": [{ "name": "symfony/http-foundation", "version": "6.4.12", "license": ["MIT"] }],
+            "packages-dev": []
+        }"#,
+    )?;
+
+    let keys_dir = tmp.path().join("keys");
+    soveca_cmd()
+        .args(["attest", "keygen", "--alg", "ed25519", "--out-dir"])
+        .arg(&keys_dir)
+        .assert()
+        .success();
+
+    let out1 = tmp.path().join("dist1");
+    let out2 = tmp.path().join("dist2");
+
+    for out in [&out1, &out2] {
+        soveca_cmd()
+            .env("SOURCE_DATE_EPOCH", "1765270800")
+            .args(["check", "--path"])
+            .arg(&proj)
+            .args(["--lang", "de", "--publish-well-known", "--sign-key"])
+            .arg(keys_dir.join("soveca.key.pem"))
+            .arg("--out")
+            .arg(out)
+            .assert()
+            .success();
+    }
+
+    for rel in [
+        "sbom.cdx.json",
+        "sbom.cdx.json.sigstore.json",
+        "cra-annex-vii.md",
+        "cra-annex-vii.json",
+        "cra-annex-vii.html",
+        ".well-known/cle.json",
+    ] {
+        let h1 = ArtifactDigests::from_bytes(&std::fs::read(out1.join(rel))?).sha256;
+        let h2 = ArtifactDigests::from_bytes(&std::fs::read(out2.join(rel))?).sha256;
+        assert_eq!(
+            h1, h2,
+            "{rel} must be deterministic under SOURCE_DATE_EPOCH"
+        );
+    }
+
+    // Verify signed SBOM bundle generated by `check --sign-key`
+    soveca_cmd()
+        .args(["attest", "verify", "--target"])
+        .arg(out1.join("sbom.cdx.json"))
+        .arg("--bundle")
+        .arg(out1.join("sbom.cdx.json.sigstore.json"))
+        .arg("--pubkey")
+        .arg(keys_dir.join("soveca.pub.pem"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"verified\": true"));
 
     Ok(())
 }

@@ -7,19 +7,27 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Decentralized local-first axum REST API server (127.0.0.1 default)"
+description = "Decentralized local-first axum REST API server, OpenAPI 3.1 schema, continuous monitoring & embedded web UI (127.0.0.1 default)"
 
 [lints]
 workspace = true
 
 [dependencies]
 axum.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+soveca-attest.workspace = true
 soveca-core.workspace = true
+soveca-cra.workspace = true
 soveca-regcorpus.workspace = true
+soveca-sbom.workspace = true
+soveca-vex.workspace = true
+soveca-vulndb.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tower.workspace = true

@@ -4,6 +4,28 @@ All notable changes to **SOVECA — Open CRA & VEX Compliance Engine (OCVCE)** a
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] — 2026-12-09
+
+### Added
+- **Decentralized REST API, OpenAPI 3.1, Bearer Auth & Embedded Web UI (`soveca-api`, AP 3.1):**
+  - Expanded `soveca serve [--ui] [--auth-token-env <VAR>] [--db <PATH>] [--webhook-url <URL>]` on `127.0.0.1:8443` default with non-loopback safety guard and optional constant-time Bearer token enforcement across `/api/v1/*`.
+  - Embedded zero-external-asset HTML5 compliance dashboard (`crates/soveca-api/src/ui.html`) served at `/` and `/ui` only when `--ui` is explicitly enabled.
+  - Added `/api/v1/openapi.json` (OpenAPI 3.1.0), `/api/v1/regulatory/resolve`, `/api/v1/sbom/generate`, `/api/v1/sbom/validate`, `/api/v1/vex/evaluate`, `/api/v1/attest/sign`, `/api/v1/attest/verify`, `/api/v1/cra/dossier`, `/api/v1/cra/article14/draft`, and `/api/v1/monitor/scan` (active KEV/EUVD 24h alerts & webhook dispatch).
+- **Full Bilingual EU CRA Annex VII Dossier & Annex V Declaration (`soveca-cra`, AP 3.2):**
+  - Compiled `CraAnnexViiDossier` linking physical SBOM digests (`SHA-256`/`SHA-512`), VEX status counts, cryptographic attestation verification state, all 15 EU CRA Annex I Part I & II clauses, 4-tier Lex-Superior conflict resolution records, and pre-filled Annex V Declaration of Conformity.
+  - Deterministic `--format md|json|html` and `--lang de|en` output on `soveca cra dossier` (with XSS-escaped, print-ready standalone HTML5).
+- **Persistent Article 14 Hash-Chained Journal, CSPRNG Salts & ENISA SRP Drafter (`soveca-cra`, AP 3.3):**
+  - Added `soveca cra article14 log --journal <path> [--salt]` (hash-chained JSONL + optional 32-byte CSPRNG salt `SHA-256(salt || entry_sha256)`) and `soveca cra article14 verify --journal <path>` (`ExitCode 3` on tampering).
+  - Implemented `soveca cra article14 draft` producing localized (`de`/`en`) 24h/72h/14d SRP drafts, `DelVO (EU) 2026/881` embargo flags (`AMBER+STRICT` vs. `CLEAR`), and machine-readable OASIS CSAF 2.0 JSON payloads.
+- **ECMA-428 CLE & Complete `.well-known` Publisher (`soveca-cra`, AP 3.4):**
+  - Upgraded `soveca cra publish-files` to generate `/.well-known/cle.json` (ECMA-428 Common Lifecycle Enumeration), `/.well-known/security.txt`, and `/.well-known/csaf/{provider-metadata.json,index.txt,changes.csv}` gated by `EmbargoGate`.
+- **Signed Runtime Regulatory Bundles (`soveca-regcorpus`, AP 3.6):**
+  - Implemented `soveca reg export|verify|import|sync|status [--strict-freshness]` backed by canonical JSON / gzipped `.sigstore.json` bundles (`Ed25519`/`ECDSA P-256`) with 32 MiB decompression guard (`ExitCode 3` on tampering).
+- **CI/CD & Shared-Hosting Deployment Templates (`deploy/`, AP 3.5):**
+  - Added multi-stage non-root `deploy/Containerfile`, GitHub Actions, GitLab CI, Forgejo/Woodpecker CI workflows, and rootless SSH/Cron script (`deploy/shared-hosting/soveca-cron-check.sh`).
+- **Configuration Extension (`soveca-core`):**
+  - Added strictly opt-in `attestation.ppc_seals` (`enabled: false` default) in `SovecaConfig` and `examples/soveca.yaml`.
+
 ## [0.3.0] — 2026-12-09
 
 ### Added

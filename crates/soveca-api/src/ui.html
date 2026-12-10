@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SOVECA — Local CRA &amp; VEX Compliance Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      padding: 1rem 1.5rem;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+    }
+    .brand h1 { margin: 0; font-size: 1.15rem; letter-spacing: .02em; }
+    .brand span { color: var(--muted); font-size: .85rem; }
+    .auth-box { display: flex; gap: .5rem; align-items: center; }
+    .auth-box input {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: .35rem .6rem;
+      border-radius: 6px;
+      font-size: .85rem;
+    }
+    nav {
+      display: flex;
+      gap: .5rem;
+      padding: .75rem 1.5rem;
+      border-bottom: 1px solid var(--border);
+      background: #0f172a;
+      flex-wrap: wrap;
+    }
+    nav button {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      padding: .45rem .85rem;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    nav button.active {
+      background: var(--surface);
+      color: var(--accent);
+      border-color: var(--border);
+    }
+    main { max-width: 1120px; margin: 1.5rem auto; padding: 0 1.25rem; }
+    section { display: none; }
+    section.active { display: block; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.15rem;
+      margin-bottom: 1.25rem;
+    }
+    h2 { margin-top: 0; font-size: 1.05rem; color: var(--accent); }
+    label { display: block; margin: .65rem 0 .25rem; font-size: .88rem; color: var(--muted); }
+    input[type=text], input[type=datetime-local], select, textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: .5rem .65rem;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: .86rem;
+    }
+    textarea { min-height: 150px; resize: vertical; }
+    button.primary {
+      margin-top: .85rem;
+      background: var(--accent);
+      color: #082f49;
+      border: none;
+      padding: .55rem 1.1rem;
+      border-radius: 6px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    pre {
+      background: #020617;
+      border: 1px solid var(--border);
+      padding: .85rem;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: .82rem;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+    th, td { border-bottom: 1px solid var(--border); padding: .5rem; text-align: left; }
+    th { color: var(--muted); }
+    .pill {
+      display: inline-block;
+      padding: .15rem .55rem;
+      border-radius: 999px;
+      font-size: .78rem;
+      font-weight: 700;
+    }
+    .ok { background: rgba(34,197,94,.16); color: var(--ok); }
+    .warn { background: rgba(245,158,11,.16); color: var(--warn); }
+    .danger { background: rgba(239,68,68,.16); color: var(--danger); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: .85rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>SOVECA — Open CRA &amp; VEX Compliance Engine</h1>
+      <span>100% Local-First · Air-Gapped Capable · Zero Cloud Requirement · OpenAPI: <a href="/api/v1/openapi.json" style="color:var(--accent)">/api/v1/openapi.json</a></span>
+    </div>
+    <div class="auth-box">
+      <label for="bearerToken" style="margin:0">Bearer Token (optional):</label>
+      <input id="bearerToken" type="password" placeholder="Optional API token">
+    </div>
+  </header>
+
+  <nav>
+    <button type="button" class="active" data-tab="overview">System &amp; Legal Baseline</button>
+    <button type="button" data-tab="sbom">SBOM Validator (BSI TR-03183-2)</button>
+    <button type="button" data-tab="art14">Article 14 Traffic Light &amp; VEX Policy</button>
+    <button type="button" data-tab="dossier">Annex VII Dossier (DE / EN)</button>
+  </nav>
+
+  <main>
+    <section id="tab-overview" class="active">
+      <div class="card">
+        <h2>Engine Health &amp; Regulatory Baseline (4-Tier Lex-Superior)</h2>
+        <div id="healthBox">Loading local API status...</div>
+        <button type="button" class="primary" id="btnRefreshHealth">Refresh Baseline</button>
+      </div>
+      <div class="card">
+        <h2>Tracked Statutory &amp; Normative Instruments (14)</h2>
+        <table>
+          <thead><tr><th>Rank</th><th>Jur.</th><th>ID</th><th>Title</th></tr></thead>
+          <tbody id="regRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-sbom">
+      <div class="card">
+        <h2>Validate CycloneDX 1.7 (JSON/XML) or SPDX 3.0.1 (JSON-LD)</h2>
+        <label for="sbomInput">Paste SBOM Payload</label>
+        <textarea id="sbomInput" placeholder='{"bomFormat":"CycloneDX","specVersion":"1.7",...}'></textarea>
+        <label><input type="checkbox" id="sbomStrict" checked> Enforce strict BSI TR-03183-2 &amp; CISA 2026 rules</label>
+        <button type="button" class="primary" id="btnValidateSbom">Validate SBOM</button>
+        <pre id="sbomResult">Awaiting input...</pre>
+      </div>
+    </section>
+
+    <section id="tab-art14">
+      <div class="card">
+        <h2>EU CRA Article 14 Deadlines &amp; ENISA SRP Drafter</h2>
+        <div class="grid">
+          <div>
+            <label for="art14Cve">Vulnerability ID</label>
+            <input id="art14Cve" type="text" value="CVE-2026-12345">
+          </div>
+          <div>
+            <label for="art14Ts">Awareness UTC (RFC 3339)</label>
+            <input id="art14Ts" type="text" value="2026-12-09T12:00:00Z">
+          </div>
+          <div>
+            <label for="art14Csirt">Coordinator CSIRT Country</label>
+            <input id="art14Csirt" type="text" value="AT">
+          </div>
+          <div>
+            <label for="art14Lang">Language</label>
+            <select id="art14Lang"><option value="de">Deutsch (de)</option><option value="en">English (en)</option></select>
+          </div>
+        </div>
+        <label><input type="checkbox" id="art14Exploited" checked> Actively exploited (triggers 24h / 72h / 14d statutory clock &amp; DelVO 2026/881 check)</label>
+        <label><input type="checkbox" id="art14Patched"> Remediation patch already released</label>
+        <button type="button" class="primary" id="btnDraftArt14">Compute Deadlines &amp; Generate SRP Draft</button>
+        <div id="deadlineLight" style="margin-top:.85rem"></div>
+        <pre id="art14Result">Awaiting input...</pre>
+      </div>
+
+      <div class="card">
+        <h2>Audited VEX Policy Helper (.soveca/vex-policy.yaml)</h2>
+        <p style="font-size:.88rem;color:var(--muted)">Every human override requires a justification, reviewer identity, and a mandatory RFC 3339 expiration timestamp.</p>
+        <div class="grid">
+          <div><label for="polCve">CVE ID</label><input id="polCve" type="text" value="CVE-2026-12345"></div>
+          <div><label for="polPurl">Component PURL</label><input id="polPurl" type="text" value="pkg:composer/vendor/package@1.0.0"></div>
+          <div><label for="polReviewer">Reviewer</label><input id="polReviewer" type="text" value="Wolfgang Preier <preier@ppc.at>"></div>
+          <div><label for="polExpires">Expires At (RFC 3339)</label><input id="polExpires" type="text" value="2027-06-30T23:59:59Z"></div>
+        </div>
+        <button type="button" class="primary" id="btnGenPolicy">Generate YAML Snippet</button>
+        <pre id="polYaml">Click Generate YAML Snippet...</pre>
+      </div>
+    </section>
+
+    <section id="tab-dossier">
+      <div class="card">
+        <h2>Generate EU CRA Annex VII Technical Documentation Dossier</h2>
+        <div class="grid">
+          <div>
+            <label for="dosLang">Report Language</label>
+            <select id="dosLang"><option value="de">Deutsch (de)</option><option value="en">English (en)</option></select>
+          </div>
+          <div>
+            <label for="dosFormat">Format</label>
+            <select id="dosFormat"><option value="markdown">Markdown</option><option value="json">JSON</option><option value="html">Standalone HTML</option></select>
+          </div>
+        </div>
+        <button type="button" class="primary" id="btnCompileDossier">Compile Dossier</button>
+        <pre id="dossierOut">Awaiting compilation...</pre>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    function apiHeaders() {
+      const h = { "Content-Type": "application/json" };
+      const tok = document.getElementById("bearerToken").value.trim();
+      if (tok) h["Authorization"] = "Bearer " + tok;
+      return h;
+    }
+
+    document.querySelectorAll("nav button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("nav button").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll("main section").forEach((s) => s.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+      });
+    });
+
+    async function loadBaseline() {
+      const hRes = await fetch("/api/v1/health", { headers: apiHeaders() });
+      const hData = await hRes.json();
+      document.getElementById("healthBox").innerHTML =
+        `<span class="pill ok">${hData.status.toUpperCase()}</span> ` +
+        `Engine <code>${hData.engine} v${hData.version}</code> · Zero-Cloud: <code>${hData.local_first_zero_cloud}</code>`;
+      const rRes = await fetch("/api/v1/regulatory/status", { headers: apiHeaders() });
+      const rData = await rRes.json();
+      const tbody = document.getElementById("regRows");
+      tbody.innerHTML = "";
+      for (const doc of rData.documents || []) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td><code>${doc.rank}</code></td><td>${doc.jurisdiction}</td><td><code>${doc.doc_id}</code></td><td>${doc.title}</td>`;
+        tbody.appendChild(tr);
+      }
+    }
+
+    document.getElementById("btnRefreshHealth").addEventListener("click", loadBaseline);
+
+    document.getElementById("btnValidateSbom").addEventListener("click", async () => {
+      const raw = document.getElementById("sbomInput").value;
+      const strict = document.getElementById("sbomStrict").checked;
+      const res = await fetch("/api/v1/sbom/validate", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({ sbom: raw, bsi_strict: strict })
+      });
+      document.getElementById("sbomResult").textContent = JSON.stringify(await res.json(), null, 2);
+    });
+
+    document.getElementById("btnDraftArt14").addEventListener("click", async () => {
+      const payload = {
+        cve: document.getElementById("art14Cve").value.trim(),
+        awareness_utc: document.getElementById("art14Ts").value.trim(),
+        csirt_country: document.getElementById("art14Csirt").value.trim(),
+        lang: document.getElementById("art14Lang").value,
+        actively_exploited: document.getElementById("art14Exploited").checked,
+        patch_available: document.getElementById("art14Patched").checked
+      };
+      const res = await fetch("/api/v1/cra/article14/draft", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      const embargo = data.srp_package && data.srp_package.public_embargo_active;
+      document.getElementById("deadlineLight").innerHTML =
+        `<span class="pill ${embargo ? "danger" : "ok"}">${embargo ? "EMBARGO GATE ACTIVE (DelVO 2026/881)" : "NO PUBLIC EMBARGO BLOCK"}</span>`;
+      document.getElementById("art14Result").textContent = JSON.stringify(data, null, 2);
+    });
+
+    document.getElementById("btnGenPolicy").addEventListener("click", () => {
+      const yaml = [
+        "version: 1",
+        "overrides:",
+        `  - vulnerability_id: "${document.getElementById("polCve").value.trim()}"`,
+        `    purl_prefix: "${document.getElementById("polPurl").value.trim()}"`,
+        "    status: \"not_affected\"",
+        "    justification: \"inline_mitigations_already_exist\"",
+        "    impact_statement: \"Validated endpoint restriction active in production deployment.\"",
+        `    reviewer: "${document.getElementById("polReviewer").value.trim()}"`,
+        `    expires_at_utc: "${document.getElementById("polExpires").value.trim()}"`
+      ].join("\n");
+      document.getElementById("polYaml").textContent = yaml;
+    });
+
+    document.getElementById("btnCompileDossier").addEventListener("click", async () => {
+      const res = await fetch("/api/v1/cra/dossier", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          lang: document.getElementById("dosLang").value,
+          format: document.getElementById("dosFormat").value
+        })
+      });
+      const data = await res.json();
+      document.getElementById("dossierOut").textContent = data.rendered || JSON.stringify(data, null, 2);
+    });
+
+    loadBaseline().catch(() => {});
+  </script>
+</body>
+</html>

@@ -19,10 +19,13 @@ use soveca_core::{
     SovecaConfig, SovecaError, SovecaResult,
 };
 use soveca_cra::{
-    render_csaf_provider_metadata, render_security_txt, AnnexViiDossierSummary, AwarenessLogEntry,
-    EmbargoGate,
+    draft_enisa_srp_package, publish_well_known_bundle, AwarenessJournal, AwarenessLogEntry,
+    CraAnnexViiDossier, DossierFormat, SrpReportStage,
 };
-use soveca_regcorpus::baseline_corpus;
+use soveca_regcorpus::{
+    evaluate_freshness, export_signed_bundle_file, sign_regulatory_bundle, sync_regulatory_state,
+    verify_signed_bundle_file, ActiveRegulatoryState, RegulatoryBundle,
+};
 use soveca_sbom::{
     export_cyclonedx_1_7_json, export_sbom, validate_sbom_strict_or_err, ProjectScanner, SbomFormat,
 };
@@ -70,14 +73,14 @@ enum TopCommand {
         #[command(subcommand)]
         action: AttestCommand,
     },
-    /// Generate CRA Annex VII dossiers, Article 14 logs, and .well-known web compliance files
+    /// Generate CRA Annex VII dossiers, Article 14 logs/SRP drafts, and .well-known web compliance files
     Cra {
         #[command(subcommand)]
         action: CraCommand,
     },
     /// Start the decentralized local REST API daemon (default 127.0.0.1:8443)
     Serve(ServeArgs),
-    /// Run end-to-end compliance gate (reg -> sbom generate -> sbom validate -> cra dossier)
+    /// Run all-in-one compliance gate (reg -> sbom -> validate -> optional vex/attest/well-known -> cra dossier)
     Check(CheckArgs),
 }
 
@@ -205,18 +208,64 @@ enum DbCommand {
 
 #[derive(Debug, Subcommand)]
 enum RegCommand {
-    /// Display embedded legal baseline & 4-tier Lex-Superior precedence hierarchy
+    /// Display active regulatory bundle, 4-tier Lex-Superior hierarchy, and freshness TTL
     Status {
         /// Emit structured JSON output
         #[arg(long)]
         json: bool,
+        /// Optional active regulatory state JSON file (defaults to .soveca/regulatory-active.json)
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Freshness TTL threshold in whole days
+        #[arg(long, default_value_t = 30)]
+        max_age_days: u32,
+        /// Exit with Code 4 if the active regulatory snapshot exceeds --max-age-days
+        #[arg(long)]
+        strict_freshness: bool,
     },
-    /// Synchronize signed runtime regulatory bundle
-    Sync,
-    /// Verify cryptographic signature of active regulatory bundle
-    Verify,
-    /// Import offline signed regulatory bundle
-    Import { bundle: PathBuf },
+    /// Export and sign a regulatory baseline bundle (.json or .json.gz) for distribution or air-gapped import
+    Export {
+        /// Path to PKCS#8 PEM signing private key (Ed25519 or ECDSA P-256)
+        #[arg(long)]
+        key: PathBuf,
+        /// Output bundle file path (supports .json or .json.gz)
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional bundle version label
+        #[arg(long, default_value = "0.4.0-baseline")]
+        bundle_version: String,
+    },
+    /// Synchronize active runtime regulatory state from HTTPS URL or refresh local baseline snapshot
+    Sync {
+        /// Optional HTTPS URL serving a signed regulatory bundle (.json or .json.gz)
+        #[arg(long)]
+        url: Option<String>,
+        /// Trusted SPKI PEM public key (required when --url is specified)
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        /// Optional active regulatory state JSON file (defaults to .soveca/regulatory-active.json)
+        #[arg(long)]
+        state: Option<PathBuf>,
+    },
+    /// Cryptographically verify a signed regulatory bundle without activating it
+    Verify {
+        /// Path to signed regulatory bundle (.json or .json.gz)
+        bundle: PathBuf,
+        /// Path to trusted SPKI PEM public key
+        #[arg(long)]
+        pubkey: PathBuf,
+    },
+    /// Verify and activate an offline signed regulatory bundle (air-gapped mode)
+    Import {
+        /// Path to signed regulatory bundle (.json or .json.gz)
+        bundle: PathBuf,
+        /// Path to trusted SPKI PEM public key
+        #[arg(long)]
+        pubkey: PathBuf,
+        /// Optional active regulatory state JSON file (defaults to .soveca/regulatory-active.json)
+        #[arg(long)]
+        state: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -320,9 +369,51 @@ impl From<CliLang> for ReportLanguage {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliDossierFormat {
+    Md,
+    Json,
+    Html,
+}
+
+impl From<CliDossierFormat> for DossierFormat {
+    fn from(value: CliDossierFormat) -> Self {
+        match value {
+            CliDossierFormat::Md => Self::Markdown,
+            CliDossierFormat::Json => Self::Json,
+            CliDossierFormat::Html => Self::Html,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliSrpStage {
+    EarlyWarning24h,
+    Notification72h,
+    FinalReport14d,
+    All,
+}
+
+impl From<CliSrpStage> for SrpReportStage {
+    fn from(value: CliSrpStage) -> Self {
+        match value {
+            CliSrpStage::EarlyWarning24h => Self::EarlyWarning24h,
+            CliSrpStage::Notification72h => Self::Notification72h,
+            CliSrpStage::FinalReport14d => Self::FinalReport14d,
+            CliSrpStage::All => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliSrpFormat {
+    Json,
+    Md,
+}
+
 #[derive(Debug, Subcommand)]
 enum CraCommand {
-    /// Render EU CRA Annex VII Technical Documentation summary (DE or EN)
+    /// Render full EU CRA Annex VII Technical Documentation Dossier & Annex V Declaration (DE or EN)
     Dossier {
         /// Optional path to soveca.yaml configuration
         #[arg(long)]
@@ -330,19 +421,31 @@ enum CraCommand {
         /// Report output language (`de` or `en`)
         #[arg(long, value_enum, default_value = "en")]
         lang: CliLang,
-        /// Optional SBOM file whose SHA-512 hash is embedded in the dossier
+        /// Dossier output format (`md`, `json`, or `html`)
+        #[arg(long, value_enum, default_value = "md")]
+        format: CliDossierFormat,
+        /// Optional SBOM file included as physical evidence & Annex I digest reference
         #[arg(long)]
         sbom: Option<PathBuf>,
-        /// Write dossier Markdown to file instead of stdout
+        /// Optional VEX file (OpenVEX, CDX VEX, or CSAF 2.0) embedded in Annex I matrix
+        #[arg(long)]
+        vex: Option<PathBuf>,
+        /// Optional `.sigstore.json` bundle verified when compiling the dossier
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Trusted SPKI PEM public key used when verifying `--bundle` against `--sbom`
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        /// Write dossier output to file instead of stdout
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Manage EU CRA Article 14 awareness timestamps and ENISA SRP report drafts
+    /// Manage EU CRA Article 14 awareness timestamps, hash-chain verification, and ENISA SRP report drafts
     Article14 {
         #[command(subcommand)]
         action: Article14Action,
     },
-    /// Generate .well-known/security.txt & .well-known/csaf/provider-metadata.json (gated by DelVO 2026/881)
+    /// Generate .well-known/security.txt, ECMA-428 cle.json & .well-known/csaf/* (gated by DelVO 2026/881)
     PublishFiles {
         /// Output webroot directory
         #[arg(long)]
@@ -350,6 +453,9 @@ enum CraCommand {
         /// Optional path to soveca.yaml configuration
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Optional CSAF 2.0 advisory JSON files to index under .well-known/csaf/white/
+        #[arg(long)]
+        csaf_advisory: Vec<PathBuf>,
         /// Set if an actively exploited 0-day is involved in this release cycle
         #[arg(long)]
         actively_exploited: bool,
@@ -375,14 +481,60 @@ enum Article14Action {
         /// Flag active exploitation confirmation
         #[arg(long)]
         actively_exploited: bool,
-        /// Previous entry SHA-256 hash to chain against (optional)
+        /// Previous entry SHA-256 hash to chain against (single-entry mode without --journal)
         #[arg(long)]
         prev_sha256: Option<String>,
+        /// Optional persistent hash-chained JSONL journal file (e.g., .soveca/article14-journal.jsonl)
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        /// Generate a 32-byte CSPRNG embargo salt (`SHA-256(salt || entry_sha256)`) when writing to --journal
+        #[arg(long)]
+        salt: bool,
     },
-    /// Draft ENISA SRP 24h / 72h / 14d submission package
+    /// Verify cryptographic hash chain integrity across all entries in an Article 14 journal file
+    Verify {
+        /// Path to Article 14 JSONL journal file
+        #[arg(long)]
+        journal: PathBuf,
+    },
+    /// Draft ENISA SRP 24h / 72h / 14d submission package + OASIS CSAF 2.0 notification payload
     Draft {
+        /// Vulnerability or CVE identifier
         #[arg(long)]
         cve: String,
+        /// Awareness timestamp in RFC 3339 UTC (defaults to current UTC time)
+        #[arg(long)]
+        awareness_utc: Option<String>,
+        /// Target SRP reporting stage (`early-warning-24h`, `notification-72h`, `final-report-14d`, or `all`)
+        #[arg(long, value_enum, default_value = "all")]
+        stage: CliSrpStage,
+        /// Coordinator CSIRT country code (e.g., `AT`, `DE`)
+        #[arg(long, default_value = "AT")]
+        csirt_country: String,
+        /// Flag active exploitation confirmation
+        #[arg(long)]
+        actively_exploited: bool,
+        /// Indicate whether a remediation patch is already published
+        #[arg(long)]
+        patch_available: bool,
+        /// Fixed/patched product version string
+        #[arg(long)]
+        patch_version: Option<String>,
+        /// Short summary of temporary mitigations or remediation
+        #[arg(long)]
+        mitigation: Option<String>,
+        /// Narrative output language (`de` or `en`)
+        #[arg(long, value_enum, default_value = "en")]
+        lang: CliLang,
+        /// Output format (`json` or `md`)
+        #[arg(long, value_enum, default_value = "json")]
+        format: CliSrpFormat,
+        /// Optional path to soveca.yaml configuration
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Optional output file path
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -391,12 +543,21 @@ struct ServeArgs {
     /// Socket bind address (loopback strictly recommended)
     #[arg(long, default_value = "127.0.0.1:8443")]
     bind: SocketAddr,
-    /// Enable optional embedded web UI (available from Phase 3)
+    /// Enable embedded local compliance dashboard web UI at `/` and `/ui`
     #[arg(long)]
     ui: bool,
     /// Explicit opt-in required to bind non-loopback addresses
     #[arg(long)]
     allow_non_loopback: bool,
+    /// Environment variable name holding Bearer authentication token for `/api/v1/*` routes
+    #[arg(long)]
+    auth_token_env: Option<String>,
+    /// Optional local VulnDB cache path for VEX & monitor endpoints
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// Optional local webhook URL alerted on active KEV/EUVD hits via `/api/v1/monitor/scan`
+    #[arg(long)]
+    webhook_url: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -416,6 +577,27 @@ struct CheckArgs {
     /// Include dev dependencies in SBOM
     #[arg(long)]
     include_dev: bool,
+    /// Optional local VulnDB cache path enabling automated 4-stage VEX evaluation
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// Optional audited `.soveca/vex-policy.yaml` override file
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// Fail with Exit Code 1 if any VEX finding remains `affected`
+    #[arg(long)]
+    fail_on_affected: bool,
+    /// Optional PKCS#8 PEM private key to sign generated SBOM, VEX, and Annex VII dossier bundles
+    #[arg(long)]
+    sign_key: Option<PathBuf>,
+    /// Also publish `.well-known/{security.txt,cle.json,csaf/*}` artifacts into `<out>`
+    #[arg(long)]
+    publish_well_known: bool,
+    /// Optional active regulatory state JSON file (defaults to .soveca/regulatory-active.json)
+    #[arg(long)]
+    state: Option<PathBuf>,
+    /// Fail with Exit Code 4 if the active regulatory snapshot exceeds configured TTL
+    #[arg(long)]
+    strict_freshness: bool,
 }
 
 fn load_config(config_path: Option<&PathBuf>) -> SovecaResult<SovecaConfig> {
@@ -528,21 +710,48 @@ fn write_or_print(out: Option<&PathBuf>, content: &str) -> SovecaResult<()> {
 fn run(cli: Cli) -> SovecaResult<()> {
     match cli.command {
         TopCommand::Reg { action } => match action {
-            RegCommand::Status { json } => {
-                let docs = baseline_corpus();
+            RegCommand::Status {
+                json,
+                state,
+                max_age_days,
+                strict_freshness,
+            } => {
+                let state_path = state.unwrap_or_else(ActiveRegulatoryState::default_path);
+                let now_utc = resolve_timestamp_utc();
+                let active = ActiveRegulatoryState::load_or_baseline(&state_path, &now_utc)?;
+                let now_dt = chrono::DateTime::parse_from_rfc3339(&now_utc)
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                    .unwrap_or_else(|_| chrono::Utc::now());
+                let freshness = evaluate_freshness(
+                    &active.bundle.synced_at_utc,
+                    max_age_days,
+                    now_dt,
+                    strict_freshness,
+                )?;
                 if json {
                     let payload = serde_json::json!({
-                        "hierarchy": "Rank 1 (EU Reg) > Rank 2 (EU Dir & AT Law) > Rank 3 (Harmonized Std) > Rank 4 (BSI TR-03183)",
-                        "document_count": docs.len(),
-                        "documents": docs,
+                        "hierarchy": active.bundle.hierarchy,
+                        "bundle_version": active.bundle.bundle_version,
+                        "synced_at_utc": active.bundle.synced_at_utc,
+                        "source": active.source,
+                        "verified_sha256": active.verified_sha256,
+                        "age_days": freshness.age_days,
+                        "max_age_days": freshness.max_age_days,
+                        "is_fresh": freshness.is_fresh,
+                        "document_count": active.bundle.instruments.len(),
+                        "documents": active.bundle.instruments,
                     });
                     println!("{}", serde_json::to_string_pretty(&payload)?);
                 } else {
                     println!(
-                        "SOVECA Regulatory Baseline: {} instruments loaded (4-tier Lex-Superior hierarchy active)",
-                        docs.len()
+                        "SOVECA Regulatory State ({}): {} instruments loaded (bundle={}, age={}d, fresh={})",
+                        active.source,
+                        active.bundle.instruments.len(),
+                        active.bundle.bundle_version,
+                        freshness.age_days,
+                        freshness.is_fresh
                     );
-                    for d in &docs {
+                    for d in &active.bundle.instruments {
                         println!(
                             "- [Rank {} | {}] {}: {} ({})",
                             d.rank.as_u8(),
@@ -555,10 +764,82 @@ fn run(cli: Cli) -> SovecaResult<()> {
                 }
                 Ok(())
             }
-            RegCommand::Sync | RegCommand::Verify | RegCommand::Import { .. } => {
-                Err(SovecaError::Other(
-                    "signed runtime regulatory bundle sync/import will be activated in Phase 3 (AP 3.6); baseline 14-document corpus is embedded and active via 'soveca reg status'".to_owned(),
-                ))
+            RegCommand::Export {
+                key,
+                out,
+                bundle_version,
+            } => {
+                let ts = resolve_timestamp_utc();
+                let priv_pem = std::fs::read_to_string(&key)?;
+                let bundle = RegulatoryBundle::baseline(&bundle_version, &ts);
+                let signed = sign_regulatory_bundle(&bundle, &priv_pem, &ts)?;
+                export_signed_bundle_file(&signed, &out)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "exported": out.display().to_string(),
+                        "bundle_version": bundle.bundle_version,
+                        "sha256": signed.digests.sha256,
+                        "sha512": signed.digests.sha512,
+                        "instrument_count": bundle.instruments.len(),
+                    }))?
+                );
+                Ok(())
+            }
+            RegCommand::Sync { url, pubkey, state } => {
+                let state_path = state.unwrap_or_else(ActiveRegulatoryState::default_path);
+                let pub_pem = match pubkey {
+                    Some(p) => Some(std::fs::read_to_string(p)?),
+                    None => None,
+                };
+                let ts = resolve_timestamp_utc();
+                let rt = tokio::runtime::Runtime::new()?;
+                let active = rt.block_on(sync_regulatory_state(
+                    url.as_deref(),
+                    pub_pem.as_deref(),
+                    &state_path,
+                    &ts,
+                ))?;
+                println!("{}", serde_json::to_string_pretty(&active)?);
+                Ok(())
+            }
+            RegCommand::Verify { bundle, pubkey } => {
+                let pub_pem = std::fs::read_to_string(&pubkey)?;
+                let (parsed, report) = verify_signed_bundle_file(&bundle, &pub_pem)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "verified": report.verified,
+                        "bundle_version": parsed.bundle_version,
+                        "instrument_count": parsed.instruments.len(),
+                        "key_id": report.key_id,
+                        "sha256": report.sha256,
+                        "sha512": report.sha512,
+                    }))?
+                );
+                Ok(())
+            }
+            RegCommand::Import {
+                bundle,
+                pubkey,
+                state,
+            } => {
+                let state_path = state.unwrap_or_else(ActiveRegulatoryState::default_path);
+                let pub_pem = std::fs::read_to_string(&pubkey)?;
+                let ts = resolve_timestamp_utc();
+                let (active, report) =
+                    ActiveRegulatoryState::import_signed_file(&bundle, &pub_pem, &state_path, &ts)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "activated": state_path.display().to_string(),
+                        "bundle_version": active.bundle.bundle_version,
+                        "instrument_count": active.bundle.instruments.len(),
+                        "key_id": report.key_id,
+                        "sha256": report.sha256,
+                    }))?
+                );
+                Ok(())
             }
         },
         TopCommand::Sbom { action } => match action {
@@ -715,7 +996,9 @@ fn run(cli: Cli) -> SovecaResult<()> {
                         .file_name()
                         .and_then(|n| n.to_str())
                         .ok_or_else(|| {
-                            SovecaError::InvalidInput("cannot determine target file name".to_owned())
+                            SovecaError::InvalidInput(
+                                "cannot determine target file name".to_owned(),
+                            )
                         })?
                         .to_owned(),
                 };
@@ -754,7 +1037,9 @@ fn run(cli: Cli) -> SovecaResult<()> {
                         .file_name()
                         .and_then(|n| n.to_str())
                         .ok_or_else(|| {
-                            SovecaError::InvalidInput("cannot determine target file name".to_owned())
+                            SovecaError::InvalidInput(
+                                "cannot determine target file name".to_owned(),
+                            )
                         })?
                         .to_owned(),
                 };
@@ -793,20 +1078,56 @@ fn run(cli: Cli) -> SovecaResult<()> {
             CraCommand::Dossier {
                 config,
                 lang,
+                format,
                 sbom,
+                vex,
+                bundle,
+                pubkey,
                 out,
             } => {
                 let cfg = load_config(config.as_ref())?;
-                let sbom_sha512 = match sbom {
-                    Some(path) => {
-                        let bytes = std::fs::read(path)?;
-                        Some(ArtifactDigests::from_bytes(&bytes).sha512)
-                    }
+                let sbom_bytes = match &sbom {
+                    Some(path) => Some(std::fs::read(path)?),
                     None => None,
                 };
-                let summary = AnnexViiDossierSummary::from_config(&cfg, sbom_sha512);
-                let md = summary.render_markdown(lang.into());
-                write_or_print(out.as_ref(), &md)?;
+                let vex_raw = match vex {
+                    Some(path) => Some(std::fs::read_to_string(path)?),
+                    None => None,
+                };
+                let attestation_verified =
+                    match (bundle, pubkey, sbom.as_ref(), sbom_bytes.as_deref()) {
+                        (Some(b_path), Some(pk_path), Some(sb_path), Some(bytes)) => {
+                            let parsed: SigstoreBundle =
+                                serde_json::from_str(&std::fs::read_to_string(b_path)?)?;
+                            let pub_pem = std::fs::read_to_string(pk_path)?;
+                            let target_name = sb_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("sbom.cdx.json");
+                            let rep =
+                                verify_sigstore_bundle(target_name, bytes, &parsed, &pub_pem)?;
+                            Some(rep.verified)
+                        }
+                        (Some(_), _, _, _) => {
+                            return Err(SovecaError::InvalidInput(
+                            "--bundle verification in dossier requires both --sbom and --pubkey"
+                                .to_owned(),
+                        ));
+                        }
+                        _ => None,
+                    };
+
+                let ts = resolve_timestamp_utc();
+                let dossier = CraAnnexViiDossier::compile(
+                    &cfg,
+                    lang.into(),
+                    &ts,
+                    sbom_bytes.as_deref(),
+                    vex_raw.as_deref(),
+                    attestation_verified,
+                )?;
+                let rendered = dossier.render(format.into())?;
+                write_or_print(out.as_ref(), &rendered)?;
                 Ok(())
             }
             CraCommand::Article14 { action } => match action {
@@ -815,66 +1136,149 @@ fn run(cli: Cli) -> SovecaResult<()> {
                     awareness_utc,
                     actively_exploited,
                     prev_sha256,
+                    journal,
+                    salt,
                 } => {
-                    let ts = awareness_utc.unwrap_or_else(|| {
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                    });
-                    let entry = AwarenessLogEntry::create(
+                    let ts = awareness_utc.unwrap_or_else(resolve_timestamp_utc);
+                    if let Some(j_path) = journal {
+                        let rep = AwarenessJournal::append_entry(
+                            &j_path,
+                            &cve,
+                            &ts,
+                            actively_exploited,
+                            salt,
+                        )?;
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        let entry = AwarenessLogEntry::create(
+                            &cve,
+                            &ts,
+                            actively_exploited,
+                            prev_sha256.as_deref(),
+                        )?;
+                        println!("{}", serde_json::to_string_pretty(&entry)?);
+                    }
+                    Ok(())
+                }
+                Article14Action::Verify { journal } => {
+                    let count = AwarenessJournal::verify_journal(&journal)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "verified": true,
+                            "journal": journal.display().to_string(),
+                            "entry_count": count,
+                        }))?
+                    );
+                    Ok(())
+                }
+                Article14Action::Draft {
+                    cve,
+                    awareness_utc,
+                    stage,
+                    csirt_country,
+                    actively_exploited,
+                    patch_available,
+                    patch_version,
+                    mitigation,
+                    lang,
+                    format,
+                    config,
+                    out,
+                } => {
+                    let cfg = load_config(config.as_ref())?;
+                    let ts = awareness_utc.unwrap_or_else(resolve_timestamp_utc);
+                    let pkg = draft_enisa_srp_package(
+                        &cfg,
                         &cve,
                         &ts,
                         actively_exploited,
-                        prev_sha256.as_deref(),
+                        stage.into(),
+                        &csirt_country,
+                        patch_available,
+                        patch_version.as_deref(),
+                        mitigation.as_deref(),
+                        lang.into(),
                     )?;
-                    println!("{}", serde_json::to_string_pretty(&entry)?);
+                    let rendered = match format {
+                        CliSrpFormat::Json => serde_json::to_string_pretty(&pkg)?,
+                        CliSrpFormat::Md => pkg.render_markdown(),
+                    };
+                    write_or_print(out.as_ref(), &rendered)?;
                     Ok(())
                 }
-                Article14Action::Draft { .. } => Err(SovecaError::Other(
-                    "ENISA SRP submission package drafting is scheduled for Phase 3 (AP 3.3); use 'soveca cra article14 log' for hash-chained awareness logging".to_owned(),
-                )),
             },
             CraCommand::PublishFiles {
                 out,
                 config,
+                csaf_advisory,
                 actively_exploited,
                 patch_available,
                 embargo_cleared,
             } => {
-                EmbargoGate::check_public_release(
+                let cfg = load_config(config.as_ref())?;
+                let now_utc = resolve_timestamp_utc();
+                let published = publish_well_known_bundle(
+                    &out,
+                    &cfg,
+                    &now_utc,
+                    "2027-12-31T23:59:59Z",
+                    &csaf_advisory,
                     actively_exploited,
                     patch_available,
                     embargo_cleared,
                 )?;
-                let cfg = load_config(config.as_ref())?;
-                let well_known = out.join(".well-known");
-                let csaf_dir = well_known.join("csaf");
-                std::fs::create_dir_all(&csaf_dir)?;
-
-                let sec_txt = render_security_txt(&cfg.product.manufacturer, "2027-12-31T23:59:59Z");
-                let now_utc =
-                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                let csaf_meta = render_csaf_provider_metadata(&cfg.product.manufacturer, &now_utc)?;
-
-                std::fs::write(well_known.join("security.txt"), sec_txt)?;
-                std::fs::write(csaf_dir.join("provider-metadata.json"), csaf_meta)?;
-                println!(
-                    "Published compliance files in '{}' (Embargo Gate passed)",
-                    well_known.display()
-                );
+                println!("{}", serde_json::to_string_pretty(&published)?);
                 Ok(())
             }
         },
         TopCommand::Serve(args) => {
+            let bearer_token = match args.auth_token_env.as_deref() {
+                Some(var_name) => {
+                    let tok = std::env::var(var_name).map_err(|_| {
+                        SovecaError::InvalidInput(format!(
+                            "environment variable '{var_name}' specified via --auth-token-env is not set"
+                        ))
+                    })?;
+                    if tok.trim().is_empty() {
+                        return Err(SovecaError::InvalidInput(format!(
+                            "environment variable '{var_name}' cannot be empty"
+                        )));
+                    }
+                    Some(tok)
+                }
+                None => None,
+            };
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(soveca_api::serve(ServeOptions {
                 bind_addr: args.bind,
                 ui_enabled: args.ui,
                 allow_non_loopback: args.allow_non_loopback,
+                bearer_token,
+                vuln_db_path: args.db,
+                webhook_url: args.webhook_url,
             }))
         }
         TopCommand::Check(args) => {
             let cfg = load_config(args.config.as_ref())?;
-            let now_utc =
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let now_utc = resolve_timestamp_utc();
+
+            // 1. Verify active regulatory corpus freshness
+            let state_path = args
+                .state
+                .unwrap_or_else(ActiveRegulatoryState::default_path);
+            let active_reg = ActiveRegulatoryState::load_or_baseline(&state_path, &now_utc)?;
+            let now_dt = chrono::DateTime::parse_from_rfc3339(&now_utc)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            evaluate_freshness(
+                &active_reg.bundle.synced_at_utc,
+                cfg.regulatory.max_age_days,
+                now_dt,
+                args.strict_freshness || cfg.regulatory.strict_freshness,
+            )?;
+
+            // 2. Scan project, export deterministic SBOM & enforce BSI TR-03183-2 strict
             let bom = ProjectScanner.scan_with_timestamp(&args.path, &cfg, &now_utc)?;
             let sbom_json = export_cyclonedx_1_7_json(&bom, args.include_dev)?;
             let report = validate_sbom_strict_or_err(&sbom_json, true)?;
@@ -883,14 +1287,116 @@ fn run(cli: Cli) -> SovecaResult<()> {
             let sbom_path = args.out.join("sbom.cdx.json");
             std::fs::write(&sbom_path, &sbom_json)?;
 
-            let sbom_sha512 = ArtifactDigests::from_bytes(sbom_json.as_bytes()).sha512;
-            let summary = AnnexViiDossierSummary::from_config(&cfg, Some(sbom_sha512));
-            let dossier_path = args.out.join("cra-annex-vii.md");
-            std::fs::write(&dossier_path, summary.render_markdown(args.lang.into()))?;
+            // 3. Optional 4-stage VEX evaluation when --db is provided
+            let mut openvex_raw: Option<String> = None;
+            let mut affected_hits = 0usize;
+            if let Some(db_path) = args.db {
+                let store = LocalVulnDb::open(&db_path)?;
+                let pol = match args.policy {
+                    Some(p) => Some(VexPolicyFile::from_yaml_file(&p)?),
+                    None => None,
+                };
+                let author = format!(
+                    "{} <{}>",
+                    cfg.product.manufacturer.name, cfg.product.manufacturer.email
+                );
+                let summary = evaluate_bom_against_store(
+                    &bom,
+                    &store,
+                    Some(&args.path),
+                    pol.as_ref(),
+                    args.include_dev,
+                    &author,
+                    &now_utc,
+                )?;
+                affected_hits = summary.affected_count;
+                let ctx = VexExportContext {
+                    linked_sbom_serial: Some(bom.serial_number.clone()),
+                    publisher_name: cfg.product.manufacturer.name.clone(),
+                    publisher_namespace: cfg.product.manufacturer.website.clone(),
+                    document_title: format!("SOVECA VEX Assessment — {}", cfg.product.name),
+                };
+                let ov = export_vex(&summary.vex, VexFormat::OpenVex020, &ctx)?;
+                let csaf = export_vex(&summary.vex, VexFormat::Csaf20Vex, &ctx)?;
+                std::fs::write(args.out.join("vex.openvex.json"), &ov)?;
+                std::fs::write(args.out.join("vex.csaf.json"), &csaf)?;
+                openvex_raw = Some(ov);
+            }
 
+            // 4. Optional cryptographic signing via --sign-key
+            let mut attestation_verified = None;
+            if let Some(key_path) = args.sign_key {
+                let key_pem = std::fs::read_to_string(&key_path)?;
+                let sbom_bundle = sign_artifact_bundle(
+                    "sbom.cdx.json",
+                    sbom_json.as_bytes(),
+                    "https://cyclonedx.org/bom",
+                    serde_json::json!({ "tool": "soveca", "target": "sbom.cdx.json" }),
+                    &key_pem,
+                    &now_utc,
+                )?;
+                std::fs::write(
+                    args.out.join("sbom.cdx.json.sigstore.json"),
+                    serde_json::to_string_pretty(&sbom_bundle)?,
+                )?;
+                if let Some(ref ov) = openvex_raw {
+                    let vex_bundle = sign_artifact_bundle(
+                        "vex.openvex.json",
+                        ov.as_bytes(),
+                        "https://openvex.dev/ns/v0.2.0",
+                        serde_json::json!({ "tool": "soveca", "target": "vex.openvex.json" }),
+                        &key_pem,
+                        &now_utc,
+                    )?;
+                    std::fs::write(
+                        args.out.join("vex.openvex.json.sigstore.json"),
+                        serde_json::to_string_pretty(&vex_bundle)?,
+                    )?;
+                }
+                attestation_verified = Some(true);
+            }
+
+            // 5. Render full CRA Annex VII Dossier in Markdown, JSON & standalone HTML
+            let dossier = CraAnnexViiDossier::compile(
+                &cfg,
+                args.lang.into(),
+                &now_utc,
+                Some(sbom_json.as_bytes()),
+                openvex_raw.as_deref(),
+                attestation_verified,
+            )?;
+            let dossier_md = dossier.render(DossierFormat::Markdown)?;
+            let dossier_json = dossier.render(DossierFormat::Json)?;
+            let dossier_html = dossier.render(DossierFormat::Html)?;
+            std::fs::write(args.out.join("cra-annex-vii.md"), &dossier_md)?;
+            std::fs::write(args.out.join("cra-annex-vii.json"), &dossier_json)?;
+            std::fs::write(args.out.join("cra-annex-vii.html"), &dossier_html)?;
+
+            // 6. Optional .well-known publication (gated by DelVO 2026/881 embargo)
+            if args.publish_well_known {
+                publish_well_known_bundle(
+                    &args.out,
+                    &cfg,
+                    &now_utc,
+                    "2027-12-31T23:59:59Z",
+                    &[],
+                    affected_hits > 0,
+                    affected_hits == 0,
+                    false,
+                )?;
+            }
+
+            if args.fail_on_affected && affected_hits > 0 {
+                return Err(SovecaError::PolicyViolation(format!(
+                    "{affected_hits} affected vulnerability finding(s) remain after 4-stage VEX evaluation"
+                )));
+            }
+
+            let sbom_digests = ArtifactDigests::from_bytes(sbom_json.as_bytes());
             println!(
-                "SOVECA check passed: {} components validated (BSI TR-03183-2 strict) -> {}",
+                "SOVECA check passed: {} components validated (BSI TR-03183-2 strict, SHA-256={}) -> {}",
                 report.component_count,
+                sbom_digests.sha256,
                 args.out.display()
             );
             Ok(())

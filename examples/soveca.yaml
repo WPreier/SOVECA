@@ -59,3 +59,17 @@ vex:
 attestation:
   mode: "local-key"                 # local-key | keyless-oidc
   private_key_env: "SOVECA_SIGNING_KEY_PEM"
+  ppc_seals:
+    enabled: false                  # Opt-in only (100% local-first / zero-cloud default)
+    base_url: "https://seals.ppc.at"
+    client_id_env: "SOVECA_PPC_SEALS_CLIENT"
+    hmac_secret_env: "SOVECA_PPC_SEALS_SECRET"
+    pinned_pubkey_file: ".soveca/seals-dienst-pubkey.json"
+    anchor_artifacts:
+      - "sbom"
+      - "vex"
+      - "sigstore-bundle"
+      - "cra-dossier"
+      - "awareness-log"
+    salt_awareness_entries: true
+

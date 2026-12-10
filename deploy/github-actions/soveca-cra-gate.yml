@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reference GitHub Actions workflow running SOVECA locally in the repository runner
+
+name: SOVECA CRA & VEX Compliance Gate
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  soveca-compliance:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run decentralized SOVECA check gate
+        env:
+          SOURCE_DATE_EPOCH: "1765270800"
+        run: |
+          cargo run --release --bin soveca -- check \
+            --path . \
+            --config examples/soveca.yaml \
+            --lang de \
+            --out ./cra-dist
+
+      - name: Validate SBOM strictly against BSI TR-03183-2
+        run: |
+          cargo run --release --bin soveca -- sbom validate ./cra-dist/sbom.cdx.json --bsi-strict
+
+      - name: Upload local compliance bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cra-compliance-bundle
+          path: cra-dist/

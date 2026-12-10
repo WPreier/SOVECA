@@ -5,6 +5,10 @@
 //! EU CRA Annex VII dossier generation, Article 14 awareness hash-chain logging,
 //! Delegated Regulation (EU) 2026/881 embargo gating, and `.well-known` artifacts.
 
+pub mod article14;
+pub mod dossier;
+pub mod well_known;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use soveca_core::{
@@ -12,6 +16,15 @@ use soveca_core::{
     SovecaResult,
 };
 use soveca_regcorpus::{baseline_corpus, LegalRank, NormativeRule, PrecedenceResolver};
+
+pub use article14::{
+    draft_enisa_srp_package, AwarenessJournal, EnisaSrpPackage, JournalAppendReport, SrpReportStage,
+};
+pub use dossier::{
+    AnnexIChecklistItem, AttestationEvidenceSummary, ComplianceCheckStatus, CraAnnexViiDossier,
+    DossierFormat, EuDeclarationOfConformity, SbomEvidenceSummary, VexEvidenceSummary,
+};
+pub use well_known::{publish_well_known_bundle, render_ecma428_cle, PublishedWebArtifacts};
 
 /// Summary input for generating a CRA Annex VII Technical Documentation Dossier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
